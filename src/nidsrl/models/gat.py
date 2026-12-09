@@ -120,6 +120,9 @@ class EdgeGAT(nn.Module):
             if edge_lengths is None:
                 edge_lengths = torch.full((len(x),), edge_seq.shape[1], dtype=torch.long,
                                           device=edge_seq.device)
+            # GRU weights can become non-contiguous after state loading/device moves.
+            # Flatten once per forward to avoid cuDNN's repeated implicit compaction warning.
+            self.temporal_gru.flatten_parameters()
             seq_out, _ = self.temporal_gru(edge_seq)
             rows = torch.arange(len(x), device=x.device)
             temporal_e = seq_out[rows, edge_lengths.clamp(min=1) - 1]
