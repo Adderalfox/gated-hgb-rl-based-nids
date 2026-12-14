@@ -18,9 +18,10 @@ from typing import Any
 
 from nidsrl.experiments.calibration import q_threshold_flat
 from nidsrl.experiments.rl_common import ablation_tag, make_data, source_env_cfg, source_pairs
+from nidsrl.rl.detector import DetectorConfig
 from nidsrl.rl.env import HostPairEnv
-from nidsrl.rl.obs import obs_keep_indices
-from nidsrl.rl.policy import QPolicy, QThresholdPolicy
+from nidsrl.rl.obs import add_detector_column, obs_keep_indices
+from nidsrl.rl.policy import DetGatedQPolicy, QPolicy, QThresholdPolicy
 from nidsrl.rl.rollout import evaluate_loaded_runs, evaluate_pair_rl
 from nidsrl.rl.trainer import TrainConfig, train_dqn
 from nidsrl.utils.device import resolve_device
@@ -49,6 +50,11 @@ def run_dqn(
     block_windows: int = 6,
     fp_cost: float = 1.0,
     fpr_target: float = 0.01,
+    detector: DetectorConfig | None = None,
+    reward_form: str = "decision",
+    det_gain: float = 1.0,
+    prevent_gain: float = 1.0,
+    gate_fprs: tuple[float, ...] = (0.01, 0.03),
     val_stride: int = 1,
     eval_stride: int = 1,
     targets: list[str] | None = None,
@@ -69,8 +75,24 @@ def run_dqn(
     tc = TrainConfig(**{**tc.to_dict(), "double": VARIANTS[variant]["double"]})
     dev = resolve_device(device)
     keep = obs_keep_indices(drop_groups, keep_groups)
-    data = make_data(root, source)
-    env_cfg = source_env_cfg(data.plan, inspect_windows, block_windows, fp_cost)
+    run_hook = None
+    if detector is None:
+        data = make_data(root, source)
+    else:
+        if source.startswith("lodo_"):
+            raise ValueError("--detector supports single-source training only")
+        from nidsrl.experiments.scored_data import ScoredSourceData
+
+        # fits the supervised detector on SOURCE TRAIN; train runs get out-of-fold scores
+        data = ScoredSourceData(root, source, keep, detector, seed, log=log)
+        keep = add_detector_column(keep)
+        run_hook = data.attach_eval
+    if reward_form == "per_window" and tc.gamma <= 0:
+        raise ValueError("--reward-form per_window needs --gamma > 0 (gamma 0 ignores holds)")
+    env_cfg = source_env_cfg(
+        data.plan, inspect_windows, block_windows, fp_cost, reward_form=reward_form,
+        gamma=tc.gamma, det_gain=det_gain, prevent_gain=prevent_gain,
+    )  # fmt: skip
     pairs = source_pairs(root, source, targets)
     learner = TorchLearner(
         len(keep), hidden, VARIANTS[variant]["dueling"], lr=lr, tau=tau, device=dev
@@ -105,10 +127,24 @@ def run_dqn(
     thr = q_threshold_flat(learner.q_values, data.runs("val"), keep, env_cfg, fpr_target, seed)
     log(f"  calibrated threshold on attack_score(Q) = {thr:.4f} (source-val FPR {fpr_target})")
     train_min = (time.perf_counter() - t_start) / 60.0  # training + validation + calibration
+    det_suffix = "-det" if detector is not None else ""
     policies = {
-        "argmax": (QPolicy(learner.q_values, keep, eps=0.0), f"{variant}-mlp"),
-        "cal": (QThresholdPolicy(learner.q_values, thr, keep), f"{variant}-mlp-cal"),
+        "argmax": (QPolicy(learner.q_values, keep, eps=0.0), f"{variant}-mlp{det_suffix}"),
+        "cal": (QThresholdPolicy(learner.q_values, thr, keep), f"{variant}-mlp{det_suffix}-cal"),
     }
+    gate_thr: dict[str, tuple[float, float]] = {}
+    if detector is not None:  # detector gates the alert, Q picks inspect vs block
+        from nidsrl.experiments.scored_data import det_threshold
+
+        for f in gate_fprs:
+            dthr = det_threshold(data.runs("val"), f)
+            key = f"gate{f * 100:g}"
+            gate_thr[key] = (dthr, f)
+            policies[key] = (
+                DetGatedQPolicy(learner.q_values, dthr, keep),
+                f"{variant}-mlp-det-gate{f * 100:g}",
+            )
+            log(f"  detector gate at source-val FPR {f}: threshold {dthr:.4f}")
     out = {}
     for key, (policy, model) in policies.items():
         t_eval = time.perf_counter()
@@ -118,7 +154,7 @@ def run_dqn(
             results.append(
                 evaluate_pair_rl(
                     policy, root, pair, env_cfg=env_cfg, min_group_flows=min_group_flows,
-                    run_stride=eval_stride,
+                    run_stride=eval_stride, run_hook=run_hook,
                 )  # fmt: skip
             )
         eval_min = (time.perf_counter() - t_eval) / 60.0
@@ -131,8 +167,10 @@ def run_dqn(
                 "source": source,
                 "seed": seed,
                 "best_epoch": best.get("epoch"),
-                "threshold": thr if key == "cal" else None,
-                "fpr_target": fpr_target,
+                "threshold": gate_thr[key][0] if key in gate_thr else (thr if key == "cal" else None),
+                "fpr_target": gate_thr[key][1] if key in gate_thr else fpr_target,
+                "reward_form": reward_form,
+                "detector": None if detector is None else detector.to_dict(),
                 "n_obs_features": len(keep),
                 "hidden": list(hidden),
                 "lr": lr,

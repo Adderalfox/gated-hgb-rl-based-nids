@@ -31,18 +31,32 @@ def source_pairs(root: Path, source: str, targets: list[str] | None) -> list[dic
 
 
 def source_env_cfg(
-    plan: dict[str, Any], inspect_windows: int, block_windows: int, fp_cost: float = 1.0
+    plan: dict[str, Any],
+    inspect_windows: int,
+    block_windows: int,
+    fp_cost: float = 1.0,
+    reward_form: str = "decision",
+    gamma: float = 0.9,
+    det_gain: float = 1.0,
+    prevent_gain: float = 1.0,
 ) -> EnvConfig:
     """Environment whose class weights come from SOURCE TRAIN only.
 
     `fp_cost` multiplies the benign-alert penalty AND the collateral penalty. 1.0 is the
     class-balanced reward (a balanced-error operating point, FPR of tens of percent); larger
     values trade recall for fewer false alarms. Choose it on SOURCE validation only.
+    `reward_form="per_window"` credits a hold window by window with discount `gamma`, which
+    must be the trainer's gamma. `det_gain` / `prevent_gain` weight attack flows that are only
+    alerted (the decision window) versus held (prevented); with equal gains, noticing an attack
+    pays as much as stopping it, so a short inspect is as good as a long block per window.
     """
     ua, ub = class_weights(plan, "train")
     return EnvConfig(
         inspect_windows, block_windows,
-        RewardConfig(u_a=ua, u_b=ub, fp_cost=fp_cost, collateral_cost=fp_cost),
+        RewardConfig(
+            u_a=ua, u_b=ub, fp_cost=fp_cost, collateral_cost=fp_cost, form=reward_form, gamma=gamma,
+            det_gain=det_gain, prevent_gain=prevent_gain,
+        ),
     )  # fmt: skip
 
 

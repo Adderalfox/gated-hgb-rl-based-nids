@@ -1,0 +1,131 @@
+"""Does extra label-free context make the detector better? (no torch)
+
+Fits the same pair-window HGB with each context variant on SOURCE TRAIN only (final model, no
+out-of-fold step) and reports, on source VALIDATION and TEST, the group-level ROC-AUC and the
+flow-weighted TPR / FPR at thresholds chosen on validation for fixed benign-flow FPR budgets.
+This isolates detector quality from the response environment.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from nidsrl.data.scaling import load_scaler
+from nidsrl.experiments.pair_baseline import weighted_threshold_at_fpr
+from nidsrl.experiments.rl_common import make_data
+from nidsrl.rl.detector import CONTEXT_KINDS, DetectorBank, DetectorConfig, static_columns
+from nidsrl.rl.env import class_weights
+from nidsrl.rl.obs import obs_keep_indices
+from nidsrl.rl.rundata import load_run, run_ids
+from nidsrl.utils.seed import seed_everything
+
+
+def _gather(bank: DetectorBank, runs, split: str):
+    s, a, b = [], [], []
+    for r in runs:
+        if r.n_groups:
+            s.append(bank.score(split, r))
+            a.append(r.g_A.astype(np.float64))
+            b.append(r.g_B.astype(np.float64))
+    return np.concatenate(s), np.concatenate(a), np.concatenate(b)
+
+
+def _rates(s, a, b, thr):
+    fire = s > thr
+    return float(a[fire].sum() / max(a.sum(), 1)), float(b[fire].sum() / max(b.sum(), 1))
+
+
+def compare_detectors(
+    root: str | Path,
+    source: str,
+    seed: int,
+    *,
+    variants: tuple[str, ...] = CONTEXT_KINDS,
+    drop_groups: tuple[str, ...] = ("host_fingerprint",),
+    keep_groups: tuple[str, ...] = (),
+    fprs: tuple[float, ...] = (0.01, 0.03),
+    max_iter: int = 200,
+    benign_rate: float = 0.2,
+    log: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    from sklearn.metrics import roc_auc_score
+
+    root = Path(root)
+    seed_everything(seed)
+    data = make_data(root, source)
+    cols = static_columns(obs_keep_indices(drop_groups, keep_groups))
+    u_a, u_b = class_weights(data.plan, "train")
+    runs = {sp: [r for r in data.runs(sp) if r.n_groups] for sp in ("train", "val")}
+    scaler = load_scaler(root / "scalers" / f"{source}.json")  # test runs: same loader as eval
+    runs["test"] = [
+        r
+        for r in (
+            load_run(root / source, data.plan, "test", rid, scaler)
+            for rid in run_ids(root / source, data.plan, "test")
+        )
+        if r.n_groups
+    ]
+    rows: list[dict[str, Any]] = []
+    for kind in variants:
+        t0 = time.perf_counter()
+        cfg = DetectorConfig(max_iter=max_iter, benign_rate=benign_rate, context=kind)
+        bank = DetectorBank(cols, cfg, u_a, u_b, seed)
+        bank.fit([r.run_id for r in runs["train"]], {r.run_id: r for r in runs["train"]}.get,
+                 log=lambda *_: None, oof=False)  # fmt: skip
+        sv, av, bv = _gather(bank, runs["val"], "val")
+        st, at, bt = _gather(bank, runs["test"], "test")
+        row: dict[str, Any] = {
+            "context": kind,
+            "n_features": int(bank.final.n_features_in_),
+            "val_auc": float(roc_auc_score((av >= bv) & (av > 0), sv)),
+            "test_auc": float(roc_auc_score((at >= bt) & (at > 0), st)),
+            "budgets": {},
+            "minutes": (time.perf_counter() - t0) / 60.0,
+        }
+        for f in fprs:
+            thr = float(weighted_threshold_at_fpr(sv, bv, f))
+            row["budgets"][str(f)] = {
+                "thr": thr,
+                "val_tpr": _rates(sv, av, bv, thr)[0],
+                "val_fpr": _rates(sv, av, bv, thr)[1],
+                "test_tpr": _rates(st, at, bt, thr)[0],
+                "test_fpr": _rates(st, at, bt, thr)[1],
+            }
+        rows.append(row)
+        log(f"[detector-compare/{source}/s{seed}] {kind}: test AUC {row['test_auc']:.4f}")
+    return {"meta": {"kind": "detector_compare", "source": source, "seed": seed,
+                     "drop_groups": list(drop_groups), "fprs": list(fprs)}, "rows": rows}  # fmt: skip
+
+
+def compare_markdown(res: dict[str, Any]) -> str:
+    m = res["meta"]
+    fprs = [str(f) for f in m["fprs"]]
+    head = "| context | features | val AUC | test AUC |" + "".join(
+        f" test TPR @{f} (FPR) |" for f in fprs
+    )
+    lines = [
+        f"## Detector context comparison: {m['source']} seed {m['seed']}",
+        "",
+        (
+            "Flow-weighted rates; thresholds chosen on source validation at the benign-flow FPR "
+            "budget, rates reported on test."
+        ),
+        "",
+        head,
+        "|---|---|---|---|" + "---|" * len(fprs),
+    ]
+    for r in res["rows"]:
+        cells = "".join(
+            f" {r['budgets'][f]['test_tpr']:.3f} ({r['budgets'][f]['test_fpr']:.3f}) |"
+            for f in fprs
+        )
+        lines.append(
+            f"| {r['context']} | {r['n_features']} | {r['val_auc']:.4f} | "
+            f"{r['test_auc']:.4f} |{cells}"
+        )
+    return "\n".join(lines)

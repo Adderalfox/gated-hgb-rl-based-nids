@@ -1,0 +1,227 @@
+--- a/src/nidsrl/rl/rundata.py
++++ b/src/nidsrl/rl/rundata.py
+@@ -43,6 +43,9 @@
+     win_ptr: np.ndarray  # (n_windows + 1,) CSR offsets into groups
+     order_pw: np.ndarray  # group indices sorted by (pair, window)
+     pos_in_pw: np.ndarray  # inverse of order_pw
++    # Optional supervised detector probability per group (set by `nidsrl.rl.detector`); when
++    # present the environment appends it to the observation. Never ground truth.
++    g_det: np.ndarray | None = None
+ 
+     @property
+     def n_groups(self) -> int:
+--- a/src/nidsrl/rl/env.py
++++ b/src/nidsrl/rl/env.py
+@@ -35,6 +35,13 @@
+ N_HISTORY = 6
+ OBS_DIM = N_FEATURES + N_CONT + 1 + N_HISTORY
+ _HOLD_LOOKAHEAD_MAX = 64
++DET_CLIP = 9.0
++
++
++def det_feature(p: np.ndarray) -> np.ndarray:
++    """Detector probability -> observation column: clipped logit scaled to [-1, 1]."""
++    p = np.clip(np.asarray(p, dtype=np.float64), 1e-6, 1.0 - 1e-6)
++    return (np.clip(np.log(p / (1.0 - p)), -DET_CLIP, DET_CLIP) / DET_CLIP).astype(np.float32)
+ 
+ 
+ @dataclass
+@@ -93,6 +100,8 @@
+     def reset(self, run: RunData) -> None:
+         self.run = run
+         G, P = run.n_groups, run.n_pairs
++        # OBS_DIM columns, plus one detector column when the run carries detector scores
++        self.obs_width = OBS_DIM + (0 if run.g_det is None else 1)
+         self.t = 0
+         self.hold_until = np.full(P, -1, dtype=np.int64)
+         self.hold_score = np.zeros(P, dtype=np.float32)
+@@ -100,7 +109,7 @@
+         self.n_active = np.zeros(P, dtype=np.int64)
+         self.last_act = np.zeros(P, dtype=np.int8)
+         self.pend_has = np.zeros(P, dtype=bool)
+-        self.pend_obs = np.zeros((P, OBS_DIM), dtype=np.float32)
++        self.pend_obs = np.zeros((P, self.obs_width), dtype=np.float32)
+         self.pend_act = np.zeros(P, dtype=np.int8)
+         self.pend_rew = np.zeros(P, dtype=np.float32)
+         self.pend_t = np.zeros(P, dtype=np.int64)
+@@ -109,7 +118,7 @@
+         self.g_held = np.zeros(G, dtype=bool)
+         self.g_score = np.full(G, np.nan, dtype=np.float32)
+         self._gids = np.zeros(0, dtype=np.int64)
+-        self._obs = np.zeros((0, OBS_DIM), dtype=np.float32)
++        self._obs = np.zeros((0, self.obs_width), dtype=np.float32)
+         self.n_inspect = self.n_block = self.n_decisions = 0
+ 
+     @property
+@@ -140,9 +149,10 @@
+             ],
+             axis=1,
+         )
+-        return np.concatenate(
+-            [r.g_mean[gids], r.g_max[gids], (logn / 10.0)[:, None], history], axis=1
+-        ).astype(np.float32)
++        cols = [r.g_mean[gids], r.g_max[gids], (logn / 10.0)[:, None], history]
++        if r.g_det is not None:
++            cols.append(det_feature(r.g_det[gids])[:, None])
++        return np.concatenate(cols, axis=1).astype(np.float32)
+ 
+     def observe(self) -> dict[str, Any]:
+         """Observation for the current window: only pairs that are not currently held."""
+@@ -287,7 +297,7 @@
+             "s": self.pend_obs[left].copy(),
+             "a": self.pend_act[left].copy(),
+             "r": self.pend_rew[left].copy(),
+-            "s2": np.zeros((len(left), OBS_DIM), dtype=np.float32),
++            "s2": np.zeros((len(left), self.obs_width), dtype=np.float32),
+             "done": np.ones(len(left), dtype=bool),
+             "dt": np.ones(len(left), dtype=np.int64),
+             "t0": self.pend_t[left].copy(),
+--- a/src/nidsrl/rl/obs.py
++++ b/src/nidsrl/rl/obs.py
+@@ -16,6 +16,11 @@
+ assert N_CONT == N_CONTINUOUS
+ 
+ 
++def add_detector_column(keep: np.ndarray) -> np.ndarray:
++    """Append the detector column (index OBS_DIM; exists only when runs carry g_det)."""
++    return np.append(np.asarray(keep, dtype=np.int64), OBS_DIM)
++
++
+ def obs_keep_indices(
+     drop_groups: tuple[str, ...] | list[str] = (),
+     keep_groups: tuple[str, ...] | list[str] = (),
+--- a/src/nidsrl/rl/rollout.py
++++ b/src/nidsrl/rl/rollout.py
+@@ -143,10 +143,13 @@
+     min_group_flows: int = 500,
+     run_stride: int = 1,
+     window_s: int = 10,
++    run_hook: Callable[[str, RunData], RunData] | None = None,
+ ) -> dict[str, Any]:
+     """Evaluate a policy on one protocol pair with the SOURCE scaler (zero-shot for transfer).
+ 
+     run_stride > 1 evaluates every k-th run (quick development passes; use 1 for results).
++    `run_hook(eval_set, run)` may return the run with extra per-group data attached (e.g. the
++    supervised detector scores); it never sees labels beyond what the run already holds.
+     """
+     root = Path(root)
+     scaler = load_scaler(root / "scalers" / f"{pair['source']}.json")
+@@ -161,6 +164,8 @@
+         run = load_run(target_dir, plan, pair["eval_set"], rid, scaler, window_s)
+         if run.n_groups == 0:
+             continue
++        if run_hook is not None:
++            run = run_hook(pair["eval_set"], run)
+         results.append(rollout_run(env, run, policy))
+     seconds = time.perf_counter() - t0
+     if not results:
+--- a/src/nidsrl/experiments/dqn.py
++++ b/src/nidsrl/experiments/dqn.py
+@@ -18,8 +18,9 @@
+ 
+ from nidsrl.experiments.calibration import q_threshold_flat
+ from nidsrl.experiments.rl_common import ablation_tag, make_data, source_env_cfg, source_pairs
++from nidsrl.rl.detector import DetectorConfig
+ from nidsrl.rl.env import HostPairEnv
+-from nidsrl.rl.obs import obs_keep_indices
++from nidsrl.rl.obs import add_detector_column, obs_keep_indices
+ from nidsrl.rl.policy import QPolicy, QThresholdPolicy
+ from nidsrl.rl.rollout import evaluate_loaded_runs, evaluate_pair_rl
+ from nidsrl.rl.trainer import TrainConfig, train_dqn
+@@ -49,6 +50,7 @@
+     block_windows: int = 6,
+     fp_cost: float = 1.0,
+     fpr_target: float = 0.01,
++    detector: DetectorConfig | None = None,
+     val_stride: int = 1,
+     eval_stride: int = 1,
+     targets: list[str] | None = None,
+@@ -69,7 +71,18 @@
+     tc = TrainConfig(**{**tc.to_dict(), "double": VARIANTS[variant]["double"]})
+     dev = resolve_device(device)
+     keep = obs_keep_indices(drop_groups, keep_groups)
+-    data = make_data(root, source)
++    run_hook = None
++    if detector is None:
++        data = make_data(root, source)
++    else:
++        if source.startswith("lodo_"):
++            raise ValueError("--detector supports single-source training only")
++        from nidsrl.experiments.scored_data import ScoredSourceData
++
++        # fits the supervised detector on SOURCE TRAIN; train runs get out-of-fold scores
++        data = ScoredSourceData(root, source, keep, detector, seed, log=log)
++        keep = add_detector_column(keep)
++        run_hook = data.attach_eval
+     env_cfg = source_env_cfg(data.plan, inspect_windows, block_windows, fp_cost)
+     pairs = source_pairs(root, source, targets)
+     learner = TorchLearner(
+@@ -105,9 +118,10 @@
+     thr = q_threshold_flat(learner.q_values, data.runs("val"), keep, env_cfg, fpr_target, seed)
+     log(f"  calibrated threshold on attack_score(Q) = {thr:.4f} (source-val FPR {fpr_target})")
+     train_min = (time.perf_counter() - t_start) / 60.0  # training + validation + calibration
++    det_suffix = "-det" if detector is not None else ""
+     policies = {
+-        "argmax": (QPolicy(learner.q_values, keep, eps=0.0), f"{variant}-mlp"),
+-        "cal": (QThresholdPolicy(learner.q_values, thr, keep), f"{variant}-mlp-cal"),
++        "argmax": (QPolicy(learner.q_values, keep, eps=0.0), f"{variant}-mlp{det_suffix}"),
++        "cal": (QThresholdPolicy(learner.q_values, thr, keep), f"{variant}-mlp{det_suffix}-cal"),
+     }
+     out = {}
+     for key, (policy, model) in policies.items():
+@@ -118,7 +132,7 @@
+             results.append(
+                 evaluate_pair_rl(
+                     policy, root, pair, env_cfg=env_cfg, min_group_flows=min_group_flows,
+-                    run_stride=eval_stride,
++                    run_stride=eval_stride, run_hook=run_hook,
+                 )  # fmt: skip
+             )
+         eval_min = (time.perf_counter() - t_eval) / 60.0
+@@ -133,6 +147,7 @@
+                 "best_epoch": best.get("epoch"),
+                 "threshold": thr if key == "cal" else None,
+                 "fpr_target": fpr_target,
++                "detector": None if detector is None else detector.to_dict(),
+                 "n_obs_features": len(keep),
+                 "hidden": list(hidden),
+                 "lr": lr,
+--- a/scripts/train_dqn.py
++++ b/scripts/train_dqn.py
+@@ -23,6 +23,7 @@
+ from nidsrl.experiments.dqn import VARIANTS, run_dqn
+ from nidsrl.experiments.rl_common import format_pair
+ from nidsrl.models.features import FEATURE_GROUPS
++from nidsrl.rl.detector import DetectorConfig
+ from nidsrl.rl.trainer import TrainConfig
+ from nidsrl.utils.runs import create_run_dir
+ 
+@@ -58,7 +59,19 @@
+     ap.add_argument("--val-stride", type=int, default=1, help="use every k-th val run")
+     ap.add_argument("--eval-stride", type=int, default=1, help="1 for reported numbers")
+     ap.add_argument("--targets", nargs="*", default=None)
++    ap.add_argument(
++        "--detector", choices=["none", "hgb"], default="none",
++        help="hgb = add an out-of-fold supervised detector score to the observation (Option 1)",
++    )  # fmt: skip
++    dd = DetectorConfig()
++    ap.add_argument("--det-folds", type=int, default=dd.folds)
++    ap.add_argument("--det-max-iter", type=int, default=dd.max_iter)
++    ap.add_argument("--det-benign-rate", type=float, default=dd.benign_rate)
+     args = ap.parse_args()
++    det = (
++        None if args.detector == "none"
++        else DetectorConfig(args.det_folds, args.det_max_iter, dd.learning_rate, args.det_benign_rate)
++    )  # fmt: skip
+ 
+     tc = TrainConfig(
+         epochs=args.epochs, max_updates=args.max_updates, batch_size=args.batch_size,
+@@ -74,7 +87,7 @@
+             train_cfg=tc, lr=args.lr, tau=args.tau, inspect_windows=args.inspect_windows,
+             block_windows=args.block_windows, fp_cost=args.fp_cost, fpr_target=args.fpr_target,
+             val_stride=args.val_stride, eval_stride=args.eval_stride, targets=args.targets,
+-            tag=args.tag, device=cfg.project.device,
++            detector=det, tag=args.tag, device=cfg.project.device,
+         )  # fmt: skip
+         for key, result in out.items():
+             m = result["meta"]

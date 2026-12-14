@@ -266,6 +266,9 @@ def rl_overlay(
         & (df["target"] == source)
         & (df["kind"] == "in_dataset")
     ]
+    # one row per model and seed: collect_results lists runs in timestamp order, so keep the
+    # latest (a smoke run and the full run of the same seed must not be averaged together)
+    df = df.drop_duplicates(["model", "seed"], keep="last")
     out = []
     for model, g in df.groupby("model", sort=True):
         if any(x in model for x in exclude):

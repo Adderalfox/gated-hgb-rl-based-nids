@@ -16,6 +16,11 @@ from nidsrl.rl.rundata import N_FEATURES
 assert N_CONT == N_CONTINUOUS
 
 
+def add_detector_column(keep: np.ndarray) -> np.ndarray:
+    """Append the detector column (index OBS_DIM; exists only when runs carry g_det)."""
+    return np.append(np.asarray(keep, dtype=np.int64), OBS_DIM)
+
+
 def obs_keep_indices(
     drop_groups: tuple[str, ...] | list[str] = (),
     keep_groups: tuple[str, ...] | list[str] = (),

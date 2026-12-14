@@ -143,10 +143,13 @@ def evaluate_pair_rl(
     min_group_flows: int = 500,
     run_stride: int = 1,
     window_s: int = 10,
+    run_hook: Callable[[str, RunData], RunData] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a policy on one protocol pair with the SOURCE scaler (zero-shot for transfer).
 
     run_stride > 1 evaluates every k-th run (quick development passes; use 1 for results).
+    `run_hook(eval_set, run)` may return the run with extra per-group data attached (e.g. the
+    supervised detector scores); it never sees labels beyond what the run already holds.
     """
     root = Path(root)
     scaler = load_scaler(root / "scalers" / f"{pair['source']}.json")
@@ -161,6 +164,8 @@ def evaluate_pair_rl(
         run = load_run(target_dir, plan, pair["eval_set"], rid, scaler, window_s)
         if run.n_groups == 0:
             continue
+        if run_hook is not None:
+            run = run_hook(pair["eval_set"], run)
         results.append(rollout_run(env, run, policy))
     seconds = time.perf_counter() - t0
     if not results:

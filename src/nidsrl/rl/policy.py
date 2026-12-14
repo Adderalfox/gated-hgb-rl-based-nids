@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from nidsrl.graph.snapshot import PairTemporalHistory, Snapshot, build_snapshot
-from nidsrl.rl.env import BLOCK, HostPairEnv
+from nidsrl.rl.env import BLOCK, OBS_DIM, HostPairEnv
 from nidsrl.rl.targets import attack_score, select_actions
 
 
@@ -139,6 +139,32 @@ class QThresholdPolicy:
         q = np.asarray(self.q_fn(x[:, self.keep] if self.keep is not None else x))
         s = attack_score(q)
         return np.where(s > self.threshold, _alert_action(q), 0).astype(np.int64), s
+
+
+class DetGatedQPolicy:
+    """Detector gates the alert, the Q-agent picks the response (inspect vs block).
+
+    Alert when the detector column exceeds `det_threshold` (chosen on SOURCE validation at a
+    flow-weighted FPR budget); the alert type is the better of inspect / block by Q. Detection
+    is therefore exactly the supervised detector's, and RL only decides the response.
+    """
+
+    def __init__(
+        self,
+        q_fn: Callable[[np.ndarray], np.ndarray],
+        det_threshold: float,
+        keep: np.ndarray | None = None,
+        det_col: int = OBS_DIM,
+    ) -> None:
+        self.q_fn, self.det_threshold, self.keep, self.det_col = q_fn, det_threshold, keep, det_col
+
+    def act(self, obs: dict[str, Any], env: HostPairEnv) -> tuple[np.ndarray, np.ndarray]:
+        x = obs["obs"]
+        if len(x) == 0:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+        s = x[:, self.det_col].astype(np.float32)
+        q = np.asarray(self.q_fn(x[:, self.keep] if self.keep is not None else x))
+        return np.where(s > self.det_threshold, _alert_action(q), 0).astype(np.int64), s
 
 
 class GraphQThresholdPolicy:

@@ -62,7 +62,9 @@ def main() -> int:
         "--runs-dir", default="experiments/runs", help="existing runs to overlay"
     )
     ap.add_argument(
-        "--overlay-all", action="store_true", help="also overlay quick/temporal-grid runs"
+        "--overlay-all",
+        action="store_true",
+        help="also overlay quick/temporal-grid runs",
     )
     args = ap.parse_args()
 

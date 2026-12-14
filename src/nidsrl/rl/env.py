@@ -35,6 +35,13 @@ N_CONT = 35
 N_HISTORY = 6
 OBS_DIM = N_FEATURES + N_CONT + 1 + N_HISTORY
 _HOLD_LOOKAHEAD_MAX = 64
+DET_CLIP = 9.0
+
+
+def det_feature(p: np.ndarray) -> np.ndarray:
+    """Detector probability -> observation column: clipped logit scaled to [-1, 1]."""
+    p = np.clip(np.asarray(p, dtype=np.float64), 1e-6, 1.0 - 1e-6)
+    return (np.clip(np.log(p / (1.0 - p)), -DET_CLIP, DET_CLIP) / DET_CLIP).astype(np.float32)
 
 
 @dataclass
@@ -47,6 +54,18 @@ class RewardConfig:
     prevent_gain: float = 1.0
     collateral_cost: float = 1.0
     action_cost: tuple[float, float, float] = (0.0, 0.05, 0.1)
+    # "decision": slog(flow + resp) once per decision (original). "per_window": the decision
+    # window earns slog(flow) and every held window earns gamma**gap * slog(its own response
+    # term), so a long hold is credited window by window and the TD target's gamma**dt is
+    # consistent with the reward. `gamma` must equal the trainer's gamma (and be > 0).
+    form: str = "decision"
+    gamma: float = 0.9
+
+    def __post_init__(self) -> None:
+        if self.form not in ("decision", "per_window"):
+            raise ValueError(f"reward form must be 'decision' or 'per_window', got {self.form!r}")
+        if self.form == "per_window" and not 0.0 < self.gamma <= 1.0:
+            raise ValueError("per_window reward needs 0 < gamma <= 1 (gamma 0 would ignore holds)")
 
 
 @dataclass
@@ -93,6 +112,8 @@ class HostPairEnv:
     def reset(self, run: RunData) -> None:
         self.run = run
         G, P = run.n_groups, run.n_pairs
+        # OBS_DIM columns, plus one detector column when the run carries detector scores
+        self.obs_width = OBS_DIM + (0 if run.g_det is None else 1)
         self.t = 0
         self.hold_until = np.full(P, -1, dtype=np.int64)
         self.hold_score = np.zeros(P, dtype=np.float32)
@@ -100,7 +121,7 @@ class HostPairEnv:
         self.n_active = np.zeros(P, dtype=np.int64)
         self.last_act = np.zeros(P, dtype=np.int8)
         self.pend_has = np.zeros(P, dtype=bool)
-        self.pend_obs = np.zeros((P, OBS_DIM), dtype=np.float32)
+        self.pend_obs = np.zeros((P, self.obs_width), dtype=np.float32)
         self.pend_act = np.zeros(P, dtype=np.int8)
         self.pend_rew = np.zeros(P, dtype=np.float32)
         self.pend_t = np.zeros(P, dtype=np.int64)
@@ -109,7 +130,7 @@ class HostPairEnv:
         self.g_held = np.zeros(G, dtype=bool)
         self.g_score = np.full(G, np.nan, dtype=np.float32)
         self._gids = np.zeros(0, dtype=np.int64)
-        self._obs = np.zeros((0, OBS_DIM), dtype=np.float32)
+        self._obs = np.zeros((0, self.obs_width), dtype=np.float32)
         self.n_inspect = self.n_block = self.n_decisions = 0
 
     @property
@@ -140,9 +161,10 @@ class HostPairEnv:
             ],
             axis=1,
         )
-        return np.concatenate(
-            [r.g_mean[gids], r.g_max[gids], (logn / 10.0)[:, None], history], axis=1
-        ).astype(np.float32)
+        cols = [r.g_mean[gids], r.g_max[gids], (logn / 10.0)[:, None], history]
+        if r.g_det is not None:
+            cols.append(det_feature(r.g_det[gids])[:, None])
+        return np.concatenate(cols, axis=1).astype(np.float32)
 
     def observe(self) -> dict[str, Any]:
         """Observation for the current window: only pairs that are not currently held."""
@@ -225,6 +247,26 @@ class HostPairEnv:
             b_h += np.where(ok, r.g_B[g2], 0)
         return a_h, b_h
 
+    def _held_window_reward(self, gids: np.ndarray, hold: np.ndarray) -> np.ndarray:
+        """Discounted sum over the held windows of slog(response term of that window)."""
+        r = self.run
+        assert r is not None
+        cfg = self.cfg.reward
+        out = np.zeros(len(gids), dtype=np.float64)
+        if len(gids) == 0:
+            return out
+        pos = r.pos_in_pw[gids]
+        pair = r.g_pair[gids]
+        G = r.n_groups
+        for j in range(1, int(min(hold.max(), _HOLD_LOOKAHEAD_MAX)) + 1):
+            p2 = np.minimum(pos + j, G - 1)
+            g2 = r.order_pw[p2]
+            ok = (pos + j < G) & (r.g_pair[g2] == pair) & (r.g_win[g2] <= self.t + hold)
+            resp = cfg.prevent_gain * cfg.u_a * r.g_A[g2] - cfg.collateral_cost * cfg.u_b * r.g_B[g2]
+            gap = np.maximum(r.g_win[g2].astype(np.float64) - self.t, 0.0)
+            out += np.where(ok, cfg.gamma**gap * _slog(resp), 0.0)
+        return out
+
     def step(self, actions: np.ndarray, scores: np.ndarray | None = None) -> np.ndarray:
         """Apply one action per active pair. Returns the per-pair rewards."""
         r = self.run
@@ -248,12 +290,18 @@ class HostPairEnv:
             cfg.det_gain * cfg.u_a * A - cfg.fp_cost * cfg.u_b * B,
             -cfg.miss_cost * cfg.u_a * A,
         )
-        resp = np.zeros(len(gids))
-        if alert.any():
-            a_h, b_h = self._lookahead(gids[alert], hold[alert])
-            resp[alert] = cfg.prevent_gain * cfg.u_a * a_h - cfg.collateral_cost * cfg.u_b * b_h
         costs = np.asarray(cfg.action_cost)[a]
-        reward = (_slog(flow + resp) - costs).astype(np.float32)
+        if cfg.form == "per_window":
+            held = np.zeros(len(gids))
+            if alert.any():
+                held[alert] = self._held_window_reward(gids[alert], hold[alert])
+            reward = (_slog(flow) + held - costs).astype(np.float32)
+        else:
+            resp = np.zeros(len(gids))
+            if alert.any():
+                a_h, b_h = self._lookahead(gids[alert], hold[alert])
+                resp[alert] = cfg.prevent_gain * cfg.u_a * a_h - cfg.collateral_cost * cfg.u_b * b_h
+            reward = (_slog(flow + resp) - costs).astype(np.float32)
 
         p = r.g_pair[gids]
         self.g_score[gids] = sc
@@ -287,7 +335,7 @@ class HostPairEnv:
             "s": self.pend_obs[left].copy(),
             "a": self.pend_act[left].copy(),
             "r": self.pend_rew[left].copy(),
-            "s2": np.zeros((len(left), OBS_DIM), dtype=np.float32),
+            "s2": np.zeros((len(left), self.obs_width), dtype=np.float32),
             "done": np.ones(len(left), dtype=bool),
             "dt": np.ones(len(left), dtype=np.int64),
             "t0": self.pend_t[left].copy(),

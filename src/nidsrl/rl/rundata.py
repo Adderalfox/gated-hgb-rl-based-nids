@@ -43,6 +43,9 @@ class RunData:
     win_ptr: np.ndarray  # (n_windows + 1,) CSR offsets into groups
     order_pw: np.ndarray  # group indices sorted by (pair, window)
     pos_in_pw: np.ndarray  # inverse of order_pw
+    # Optional supervised detector probability per group (set by `nidsrl.rl.detector`); when
+    # present the environment appends it to the observation. Never ground truth.
+    g_det: np.ndarray | None = None
 
     @property
     def n_groups(self) -> int:

@@ -23,6 +23,7 @@ from nidsrl.config import load_config
 from nidsrl.experiments.dqn import VARIANTS, run_dqn
 from nidsrl.experiments.rl_common import format_pair
 from nidsrl.models.features import FEATURE_GROUPS
+from nidsrl.rl.detector import DetectorConfig
 from nidsrl.rl.trainer import TrainConfig
 from nidsrl.utils.runs import create_run_dir
 
@@ -58,7 +59,39 @@ def main() -> int:
     ap.add_argument("--val-stride", type=int, default=1, help="use every k-th val run")
     ap.add_argument("--eval-stride", type=int, default=1, help="1 for reported numbers")
     ap.add_argument("--targets", nargs="*", default=None)
+    ap.add_argument(
+        "--detector", choices=["none", "hgb"], default="none",
+        help="hgb = add an out-of-fold supervised detector score to the observation (Option 1)",
+    )  # fmt: skip
+    ap.add_argument(
+        "--reward-form", choices=["decision", "per_window"], default="decision",
+        help="per_window credits a hold window by window with discount gamma (needs --gamma > 0)",
+    )  # fmt: skip
+    ap.add_argument("--det-gain", type=float, default=1.0, help="credit for alerting an attack flow")
+    ap.add_argument(
+        "--prevent-gain", type=float, default=1.0,
+        help="credit for holding (preventing) an attack flow; > --det-gain favours longer holds",
+    )  # fmt: skip
+    ap.add_argument(
+        "--gate-fprs", nargs="*", type=float, default=[0.01, 0.03],
+        help="with --detector: also evaluate detector-gated policies at these val FPR budgets",
+    )  # fmt: skip
+    dd = DetectorConfig()
+    ap.add_argument(
+        "--det-context", choices=["none", "temporal", "host", "both"], default="none",
+        help="extra label-free context for the detector (see scripts/compare_detectors.py)",
+    )  # fmt: skip
+    ap.add_argument("--det-folds", type=int, default=dd.folds)
+    ap.add_argument("--det-max-iter", type=int, default=dd.max_iter)
+    ap.add_argument("--det-benign-rate", type=float, default=dd.benign_rate)
     args = ap.parse_args()
+    det = (
+        None if args.detector == "none"
+        else DetectorConfig(
+            args.det_folds, args.det_max_iter, dd.learning_rate, args.det_benign_rate,
+            args.det_context,
+        )
+    )  # fmt: skip
 
     tc = TrainConfig(
         epochs=args.epochs, max_updates=args.max_updates, batch_size=args.batch_size,
@@ -74,6 +107,8 @@ def main() -> int:
             train_cfg=tc, lr=args.lr, tau=args.tau, inspect_windows=args.inspect_windows,
             block_windows=args.block_windows, fp_cost=args.fp_cost, fpr_target=args.fpr_target,
             val_stride=args.val_stride, eval_stride=args.eval_stride, targets=args.targets,
+            detector=det, reward_form=args.reward_form,
+            det_gain=args.det_gain, prevent_gain=args.prevent_gain, gate_fprs=tuple(args.gate_fprs),
             tag=args.tag, device=cfg.project.device,
         )  # fmt: skip
         for key, result in out.items():

@@ -1,0 +1,259 @@
+import json
+import sys
+import types
+
+import numpy as np
+import pytest
+from rl_helpers import LinearLearner
+from test_env import SCENARIO, make_run
+
+from nidsrl.experiments.action_audit import audit_runs, one_step_rewards
+from nidsrl.experiments.scored_data import ScoredSourceData, det_threshold
+from nidsrl.rl.detector import DetectorConfig
+from nidsrl.rl.env import (
+    BLOCK,
+    INSPECT,
+    MONITOR,
+    OBS_DIM,
+    EnvConfig,
+    HostPairEnv,
+    RewardConfig,
+    det_feature,
+)
+from nidsrl.rl.obs import add_detector_column, obs_keep_indices
+from nidsrl.rl.policy import DetGatedQPolicy
+from nidsrl.rl.rollout import rollout_run
+
+PW = EnvConfig(
+    inspect_windows=1,
+    block_windows=3,
+    reward=RewardConfig(u_a=0.7, u_b=1.3, miss_cost=1.2, form="per_window", gamma=0.9),
+)
+SMALL = DetectorConfig(folds=2, max_iter=10, benign_rate=0.5)
+
+
+def test_reward_config_validates_form_and_gamma():
+    with pytest.raises(ValueError):
+        RewardConfig(form="nope")
+    with pytest.raises(ValueError):
+        RewardConfig(form="per_window", gamma=0.0)
+    assert RewardConfig(form="decision", gamma=0.0).form == "decision"  # gamma unused there
+
+
+@pytest.mark.parametrize("action", [MONITOR, INSPECT, BLOCK])
+def test_per_window_reward_matches_the_audit_and_a_hand_calculation(action):
+    run = make_run(SCENARIO, n_windows=8)
+    want = one_step_rewards(run, PW, "per_window")
+    env = HostPairEnv(PW)
+    env.reset(run)
+    while not env.done:
+        gids = env.observe()["gids"]
+        rew = env.step(np.full(len(gids), action, dtype=np.int64))
+        np.testing.assert_allclose(rew, want[gids, action], rtol=1e-5, atol=1e-6)
+
+    # hand check, first attack group of pair 1->9: window 0, attack 5 / benign 2 per window
+    first = int(np.flatnonzero((run.g_win == 0) & (run.g_A > 0))[0])
+    rc = PW.reward
+    slog = lambda x: np.sign(x) * np.log1p(abs(x))
+    flow = rc.det_gain * rc.u_a * 5 - rc.fp_cost * rc.u_b * 2
+    held = sum(rc.gamma**j * slog(rc.u_a * 5 - rc.u_b * 2) for j in (1, 2, 3))
+    manual = {
+        MONITOR: slog(-rc.miss_cost * rc.u_a * 5),
+        INSPECT: slog(flow) + rc.gamma * slog(rc.u_a * 5 - rc.u_b * 2) - rc.action_cost[INSPECT],
+        BLOCK: slog(flow) + held - rc.action_cost[BLOCK],
+    }[action]
+    assert want[first, action] == pytest.approx(manual, rel=1e-6)
+
+
+def test_per_window_reward_makes_block_win_stationary_value_on_a_persistent_attacker():
+    run = make_run([(w, 1, 9, 40, 0) for w in range(30)], n_windows=30)
+    cfg = EnvConfig(1, 6, RewardConfig(u_a=1.0, u_b=1.0, form="per_window", gamma=0.9))
+    old = audit_runs([run], cfg, 0.9, "slog")["types"]["attack, persistent"]
+    new = audit_runs([run], cfg, 0.9, "per_window")["types"]["attack, persistent"]
+    assert old["best_stationary_value"]["inspect"] > 0.9  # the diagnosed flaw
+    assert new["best_stationary_value"]["block"] > 0.7  # fixed by window-by-window credit
+
+
+def test_per_window_with_gamma_zero_is_rejected_by_run_dqn(world, monkeypatch):
+    root, _, _ = world
+    _stub_torch(monkeypatch)
+    import nidsrl.experiments.dqn as dq
+    from nidsrl.rl.trainer import TrainConfig
+
+    with pytest.raises(ValueError, match="gamma > 0"):
+        dq.run_dqn(root, "a", 0, train_cfg=TrainConfig(gamma=0.0), reward_form="per_window",
+                   min_group_flows=50, log=lambda *_: None)  # fmt: skip
+
+
+def test_det_gated_policy_alerts_by_detector_and_picks_response_by_q():
+    q_table = np.zeros((4, 3), dtype=np.float32)
+    q_table[:, INSPECT] = [1.0, 0.0, 1.0, 0.0]
+    q_table[:, BLOCK] = [0.0, 1.0, 0.0, 1.0]
+    obs = {"obs": np.zeros((4, OBS_DIM + 1), dtype=np.float32)}
+    obs["obs"][:, OBS_DIM] = [0.9, 0.9, -0.5, -0.5]  # first two pass the gate
+    obs["obs"][:, 0] = [0, 1, 2, 3]  # lets q_fn identify the row
+
+    pol = DetGatedQPolicy(lambda x: q_table[x[:, 0].astype(int)], 0.0, np.array([0]))
+    a, s = pol.act(obs, None)
+    assert a.tolist() == [INSPECT, BLOCK, MONITOR, MONITOR]
+    np.testing.assert_allclose(s, [0.9, 0.9, -0.5, -0.5])
+    assert pol.act({"obs": np.zeros((0, OBS_DIM + 1))}, None)[0].size == 0
+
+
+def test_det_threshold_respects_the_fpr_budget(world):
+    root, _, _ = world
+    data = ScoredSourceData(root, "a", obs_keep_indices(), SMALL, 0, log=lambda *_: None)
+    runs = [r for r in data.runs("val") if r.n_groups]
+    s = np.concatenate([det_feature(r.g_det) for r in runs])
+    b = np.concatenate([r.g_B.astype(float) for r in runs])
+    thr = det_threshold(runs, 0.1)
+    assert (b[s > thr].sum() / b.sum()) <= 0.1 + 1e-9
+    assert det_threshold(runs, 0.5) <= thr  # looser budget -> lower threshold
+    with pytest.raises(ValueError):
+        det_threshold([], 0.1)
+
+
+def _stub_torch(monkeypatch):
+    """Stand in for the torch learner so run_dqn's glue runs without torch."""
+
+    class FakeTorchLearner(LinearLearner):
+        def __init__(self, obs_dim, hidden, dueling, lr=0.02, tau=0.05, device="cpu"):
+            super().__init__(obs_dim, lr=0.05, tau=tau)
+
+        def state(self):
+            return {"W": self.W.copy(), "b": self.b.copy()}
+
+        def load(self, st):
+            self.W, self.b = st["W"].copy(), st["b"].copy()
+
+    mod = types.ModuleType("nidsrl.rl.dqn")
+    mod.TorchLearner = FakeTorchLearner
+    monkeypatch.setitem(sys.modules, "nidsrl.rl.dqn", mod)
+    import nidsrl.experiments.dqn as dq
+
+    monkeypatch.setattr(dq, "resolve_device", lambda d: "cpu")
+
+
+def test_run_dqn_glue_emits_gated_policies_and_reward_form(world, monkeypatch):
+    root, _, _ = world
+    _stub_torch(monkeypatch)
+    import nidsrl.experiments.dqn as dq
+    from nidsrl.rl.trainer import TrainConfig
+
+    tc = TrainConfig(epochs=2, learn_start=200, batch_size=64, buffer_capacity=20000,
+                     eps_decay_windows=200, patience=0, gamma=0.9)  # fmt: skip
+    out = dq.run_dqn(
+        root, "a", 0, train_cfg=tc, min_group_flows=50, detector=SMALL, reward_form="per_window",
+        gate_fprs=(0.05, 0.2), targets=["a"], log=lambda *_: None,
+    )  # fmt: skip
+    assert list(out) == ["argmax", "cal", "gate5", "gate20"]
+    for res in out.values():
+        m = res["meta"]
+        assert m["reward_form"] == "per_window" and m["reward"]["form"] == "per_window"
+        assert m["detector"] is not None and m["n_obs_features"] == OBS_DIM + 1
+        assert res["pairs"]
+    assert out["gate5"]["meta"]["model"] == "d3qn-mlp-det-gate5"
+    assert (
+        out["gate5"]["meta"]["fpr_target"] == 0.05 and out["gate5"]["meta"]["threshold"] is not None
+    )
+    assert out["cal"]["meta"]["threshold"] is not None
+    json.dumps(out)
+
+    # without a detector there are no gated policies and the reward form is the old one
+    out2 = dq.run_dqn(root, "a", 0, train_cfg=tc, min_group_flows=50, targets=["a"],
+                      log=lambda *_: None)  # fmt: skip
+    assert list(out2) == ["argmax", "cal"] and out2["cal"]["meta"]["reward_form"] == "decision"
+
+
+def test_gated_policy_with_a_perfect_detector_prevents_more_than_inspect_only():
+    """End to end on a persistent attacker: a gate that always fires plus Q preferring block."""
+    run = make_run([(w, 1, 9, 40, 0) for w in range(20)], n_windows=20)
+    run.g_det = np.full(run.n_groups, 0.99, dtype=np.float32)
+    cfg = EnvConfig(1, 6, RewardConfig(u_a=1.0, u_b=1.0))
+
+    def q_block(x):
+        q = np.zeros((len(x), 3), dtype=np.float32)
+        q[:, BLOCK] = 1.0
+        return q
+
+    def q_inspect(x):
+        q = np.zeros((len(x), 3), dtype=np.float32)
+        q[:, INSPECT] = 1.0
+        return q
+
+    gate = float(det_feature(np.array([0.5]))[0])
+    keep = add_detector_column(obs_keep_indices())
+    blk = rollout_run(HostPairEnv(cfg), run, DetGatedQPolicy(q_block, gate, keep))
+    insp = rollout_run(HostPairEnv(cfg), run, DetGatedQPolicy(q_inspect, gate, keep))
+    assert blk.n_block > 0 and insp.n_block == 0
+    assert blk.held.sum() > insp.held.sum()
+
+
+def test_source_env_cfg_passes_gains_and_reward_form():
+    from nidsrl.experiments.rl_common import source_env_cfg
+
+    plan = {"stats": {"train": {"attacks": 30, "flows": 100}}}
+    cfg = source_env_cfg(
+        plan, 1, 6, reward_form="per_window", gamma=0.8, det_gain=0.5, prevent_gain=2.0
+    )
+    rc = cfg.reward
+    assert (rc.form, rc.gamma, rc.det_gain, rc.prevent_gain) == ("per_window", 0.8, 0.5, 2.0)
+    assert source_env_cfg(plan, 1, 6).reward.prevent_gain == 1.0  # defaults unchanged
+
+
+@pytest.mark.parametrize("action", [INSPECT, BLOCK])
+def test_env_and_audit_agree_with_unequal_gains(action):
+    cfg = EnvConfig(
+        1, 3, RewardConfig(u_a=0.7, u_b=1.3, det_gain=0.5, prevent_gain=2.0, form="per_window")
+    )
+    run = make_run(SCENARIO, n_windows=8)
+    want = one_step_rewards(run, cfg, "per_window")
+    env = HostPairEnv(cfg)
+    env.reset(run)
+    while not env.done:
+        gids = env.observe()["gids"]
+        rew = env.step(np.full(len(gids), action, dtype=np.int64))
+        np.testing.assert_allclose(rew, want[gids, action], rtol=1e-5, atol=1e-6)
+
+
+def test_prevent_gain_above_det_gain_tilts_stationary_value_toward_block():
+    run = make_run([(w, 1, 9, 40, 0) for w in range(30)], n_windows=30)
+
+    def block_share(pg):
+        cfg = EnvConfig(1, 6, RewardConfig(u_a=1.0, u_b=1.0, prevent_gain=pg, form="per_window"))
+        t = audit_runs([run], cfg, 0.9, "per_window")["types"]["attack, persistent"]
+        return t["best_stationary_value"]["block"]
+
+    assert block_share(3.0) >= block_share(1.0)
+    assert block_share(3.0) > 0.7  # groups in the last 6 windows have a truncated hold
+
+
+def test_run_dqn_passes_gains_into_the_environment(world, monkeypatch):
+    root, _, _ = world
+    _stub_torch(monkeypatch)
+    import nidsrl.experiments.dqn as dq
+    from nidsrl.rl.trainer import TrainConfig
+
+    tc = TrainConfig(epochs=1, learn_start=100, batch_size=64, buffer_capacity=5000,
+                     eps_decay_windows=100, patience=0)  # fmt: skip
+    out = dq.run_dqn(root, "a", 0, train_cfg=tc, min_group_flows=50, targets=["a"],
+                     reward_form="per_window", det_gain=0.5, prevent_gain=2.0,
+                     log=lambda *_: None)  # fmt: skip
+    rw = out["argmax"]["meta"]["reward"]
+    assert (rw["det_gain"], rw["prevent_gain"], rw["form"]) == (0.5, 2.0, "per_window")
+
+
+def test_run_dqn_with_detector_context_keeps_the_agent_observation_width(world, monkeypatch):
+    root, _, _ = world
+    _stub_torch(monkeypatch)
+    import nidsrl.experiments.dqn as dq
+    from nidsrl.rl.trainer import TrainConfig
+
+    tc = TrainConfig(epochs=1, learn_start=100, batch_size=64, buffer_capacity=5000,
+                     eps_decay_windows=100, patience=0)  # fmt: skip
+    det = DetectorConfig(folds=2, max_iter=10, benign_rate=0.5, context="both")
+    out = dq.run_dqn(root, "a", 0, train_cfg=tc, min_group_flows=50, targets=["a"],
+                     detector=det, gate_fprs=(0.1,), log=lambda *_: None)  # fmt: skip
+    for res in out.values():
+        assert res["meta"]["n_obs_features"] == OBS_DIM + 1  # context lives inside the detector
+        assert res["meta"]["detector"]["context"] == "both"
