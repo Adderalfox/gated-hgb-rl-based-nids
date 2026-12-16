@@ -122,6 +122,14 @@ def main() -> int:
             print(f"[{key}]")
             for p in result["pairs"]:
                 print(format_pair(p))
+            v = m.get("val") or {}
+            needed = ("macro_f1", "prevented", "collateral", "det_tpr", "det_fpr")
+            if all(v.get(k) is not None for k in needed):
+                print(
+                    f"  source-val: macroF1={v['macro_f1']:.3f} prevented={v['prevented']:.3f} "
+                    f"collateral={v['collateral']:.3f} detection-only TPR={v['det_tpr']:.3f} "
+                    f"FPR={v['det_fpr']:.4f}"
+                )
             print(f"  saved: {run_dir}\n")
     return 0
 

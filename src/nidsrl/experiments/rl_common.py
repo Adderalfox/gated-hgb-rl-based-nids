@@ -104,7 +104,11 @@ def format_pair(p: dict[str, Any]) -> str:
         return head + " (see results.json)"
     line = f"{head} macroF1={vals[0]:.3f} TPR={vals[1]:.3f} FPR={vals[2]:.4f} AUC={vals[3]:.3f}"
     pv, cl = rs["prevented_attack_share"], rs["collateral_benign_share"]
-    return line + (f" prevented={pv:.3f} collateral={cl:.3f}" if None not in (pv, cl) else "")
+    line += f" prevented={pv:.3f} collateral={cl:.3f}" if None not in (pv, cl) else ""
+    db = (p.get("detection") or {}).get("binary") or {}
+    if db.get("tpr") is not None and db.get("fpr") is not None:
+        line += f" | detection-only TPR={db['tpr']:.3f} FPR={db['fpr']:.4f}"
+    return line
 
 
 class MultiSourceData:

@@ -86,6 +86,8 @@ def _slim(report: dict[str, Any]) -> dict[str, Any]:
         "prevented": rs["prevented_attack_share"],
         "collateral": rs["collateral_benign_share"],
         "alerted": rs["alerted_flow_share"],
+        "det_tpr": report.get("detection", {}).get("binary", {}).get("tpr"),
+        "det_fpr": report.get("detection", {}).get("binary", {}).get("fpr"),
     }
 
 
@@ -250,11 +252,14 @@ def rl_overlay(
     runs_dir: str | Path,
     source: str,
     exclude: tuple[str, ...] = ("quick", "temporal_grid"),
+    include: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     """In-dataset test metrics (mean over seeds) of existing `rl_env` runs, per model.
 
     Models whose label contains any `exclude` substring (short smoke runs, the temporal grid)
-    are skipped; pass `exclude=()` to keep everything.
+    are skipped; pass `exclude=()` to keep everything. If `include` is given, only models whose
+    label contains one of its substrings are listed. Columns that older runs lack (detection-only
+    rates, source-validation metrics) are None.
     """
     from nidsrl.eval.report import collect_results
 
@@ -273,12 +278,23 @@ def rl_overlay(
     for model, g in df.groupby("model", sort=True):
         if any(x in model for x in exclude):
             continue
+        if include and not any(x in model for x in include):
+            continue
+
+        def mean(col: str, g=g) -> float | None:
+            if col not in g or g[col].dropna().empty:
+                return None
+            return float(g[col].astype(float).mean())
+
         out.append({
             "model": model, "n_seeds": int(g["seed"].nunique()),
             "macro_f1": float(g["macro_f1"].mean()), "tpr": float(g["tpr"].mean()),
             "fpr": float(g["fpr"].mean()),
             "prevented": float(g["prevented"].mean()),
             "collateral": float(g["collateral"].mean()),
+            "det_tpr": mean("det_tpr"), "det_fpr": mean("det_fpr"),
+            "val_f1": mean("val_macro_f1"), "val_prevented": mean("val_prevented"),
+            "val_collateral": mean("val_collateral"),
         })  # fmt: skip
     return out
 
@@ -342,8 +358,11 @@ def frontier_markdown(
                 "runs made with a different eval stride are not exactly comparable):"
             ),
             "",
-            "| model | seeds | F1 | prevented | collateral | matched or beaten by a frontier rule? |",
-            "|---|---|---|---|---|---|",
+            (
+                "| model | seeds | F1 | prevented | collateral | detection-only TPR / FPR "
+                "| val F1 / prev / coll | matched or beaten by a frontier rule? |"
+            ),
+            "|---|---|---|---|---|---|---|---|",
         ]
         for o in overlay:
             verdict = (
@@ -351,6 +370,8 @@ def frontier_markdown(
             )
             lines.append(
                 f"| {o['model']} | {o['n_seeds']} | {f3(o['macro_f1'])} | {f3(o['prevented'])} "
-                f"| {f3(o['collateral'])} | {verdict} |"
+                f"| {f3(o['collateral'])} | {f3(o.get('det_tpr'))} / {f3(o.get('det_fpr'))} "
+                f"| {f3(o.get('val_f1'))} / {f3(o.get('val_prevented'))} / "
+                f"{f3(o.get('val_collateral'))} | {verdict} |"
             )
     return "\n".join(lines)

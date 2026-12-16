@@ -21,6 +21,9 @@ METRIC_PATHS: dict[str, tuple[str, ...]] = {
     "unseen_detection_rate": ("groups", "unseen_detection_rate"),
     "prevented": ("response", "prevented_attack_share"),
     "collateral": ("response", "collateral_benign_share"),
+    "det_tpr": ("detection", "binary", "tpr"),
+    "det_fpr": ("detection", "binary", "fpr"),
+    "det_macro_f1": ("detection", "binary", "macro_f1"),
 }
 
 
@@ -55,6 +58,9 @@ def collect_results(runs_dir: str | Path, kind: str = "baseline") -> pd.DataFram
             }
             for name, mpath in METRIC_PATHS.items():
                 row[name] = _dig(pair, mpath)
+            val = meta.get("val") or {}  # source-validation metrics, for choosing among variants
+            for name in ("macro_f1", "prevented", "collateral", "det_tpr", "det_fpr"):
+                row[f"val_{name}"] = val.get(name)
             rows.append(row)
     return pd.DataFrame(rows)
 

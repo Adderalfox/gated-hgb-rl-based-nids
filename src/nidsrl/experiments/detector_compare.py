@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 
 from nidsrl.data.scaling import load_scaler
+from nidsrl.data.taxonomy import BENIGN, GROUPS
 from nidsrl.experiments.pair_baseline import weighted_threshold_at_fpr
 from nidsrl.experiments.rl_common import make_data
 from nidsrl.rl.detector import CONTEXT_KINDS, DetectorBank, DetectorConfig, static_columns
@@ -26,13 +27,24 @@ from nidsrl.utils.seed import seed_everything
 
 
 def _gather(bank: DetectorBank, runs, split: str):
-    s, a, b = [], [], []
+    s, a, b, c = [], [], [], []
     for r in runs:
         if r.n_groups:
             s.append(bank.score(split, r))
             a.append(r.g_A.astype(np.float64))
             b.append(r.g_B.astype(np.float64))
-    return np.concatenate(s), np.concatenate(a), np.concatenate(b)
+            c.append(r.g_cats.astype(np.float64))
+    return np.concatenate(s), np.concatenate(a), np.concatenate(b), np.concatenate(c)
+
+
+def _per_category(cats: np.ndarray, fire: np.ndarray) -> dict[str, dict[str, float]]:
+    """Flow-weighted recall of each attack category (coarse taxonomy groups)."""
+    out: dict[str, dict[str, float]] = {}
+    for i, name in enumerate(GROUPS):
+        n = float(cats[:, i].sum())
+        if name != BENIGN and n > 0:
+            out[name] = {"n_flows": n, "recall": float(cats[fire, i].sum() / n)}
+    return out
 
 
 def _rates(s, a, b, thr):
@@ -77,8 +89,8 @@ def compare_detectors(
         bank = DetectorBank(cols, cfg, u_a, u_b, seed)
         bank.fit([r.run_id for r in runs["train"]], {r.run_id: r for r in runs["train"]}.get,
                  log=lambda *_: None, oof=False)  # fmt: skip
-        sv, av, bv = _gather(bank, runs["val"], "val")
-        st, at, bt = _gather(bank, runs["test"], "test")
+        sv, av, bv, _ = _gather(bank, runs["val"], "val")
+        st, at, bt, ct = _gather(bank, runs["test"], "test")
         row: dict[str, Any] = {
             "context": kind,
             "n_features": int(bank.final.n_features_in_),
@@ -95,6 +107,7 @@ def compare_detectors(
                 "val_fpr": _rates(sv, av, bv, thr)[1],
                 "test_tpr": _rates(st, at, bt, thr)[0],
                 "test_fpr": _rates(st, at, bt, thr)[1],
+                "per_category": _per_category(ct, st > thr),
             }
         rows.append(row)
         log(f"[detector-compare/{source}/s{seed}] {kind}: test AUC {row['test_auc']:.4f}")
@@ -128,4 +141,28 @@ def compare_markdown(res: dict[str, Any]) -> str:
             f"| {r['context']} | {r['n_features']} | {r['val_auc']:.4f} | "
             f"{r['test_auc']:.4f} |{cells}"
         )
+    # which attack categories does each variant miss? (test recall at each budget)
+    for f in fprs:
+        cats = sorted({c for r in res["rows"] for c in r["budgets"][f]["per_category"]})
+        if not cats:
+            continue
+        lines += [
+            "",
+            f"### Test recall per attack category at the {f} budget (flow-weighted)",
+            "",
+            "| category | test flows | " + " | ".join(r["context"] for r in res["rows"]) + " |",
+            "|---|---|" + "---|" * len(res["rows"]),
+        ]
+        for c in cats:
+            n = max(
+                r["budgets"][f]["per_category"].get(c, {"n_flows": 0})["n_flows"]
+                for r in res["rows"]
+            )
+            cells = " | ".join(
+                f"{r['budgets'][f]['per_category'][c]['recall']:.3f}"
+                if c in r["budgets"][f]["per_category"]
+                else "-"
+                for r in res["rows"]
+            )
+            lines.append(f"| {c} | {int(n):,} | {cells} |")
     return "\n".join(lines)

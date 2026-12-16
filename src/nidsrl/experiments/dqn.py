@@ -22,7 +22,7 @@ from nidsrl.rl.detector import DetectorConfig
 from nidsrl.rl.env import HostPairEnv
 from nidsrl.rl.obs import add_detector_column, obs_keep_indices
 from nidsrl.rl.policy import DetGatedQPolicy, QPolicy, QThresholdPolicy
-from nidsrl.rl.rollout import evaluate_loaded_runs, evaluate_pair_rl
+from nidsrl.rl.rollout import evaluate_loaded_runs, evaluate_pair_rl, val_summary
 from nidsrl.rl.trainer import TrainConfig, train_dqn
 from nidsrl.utils.device import resolve_device
 from nidsrl.utils.seed import seed_everything
@@ -146,7 +146,12 @@ def run_dqn(
             )
             log(f"  detector gate at source-val FPR {f}: threshold {dthr:.4f}")
     out = {}
+    val_runs_all = data.runs("val")
     for key, (policy, model) in policies.items():
+        # source-validation metrics for every policy, so variants can be compared without test
+        val_rep = evaluate_loaded_runs(
+            policy, val_runs_all, env_cfg=env_cfg, min_group_flows=min_group_flows
+        )
         t_eval = time.perf_counter()
         results = []
         for pair in pairs:
@@ -170,6 +175,7 @@ def run_dqn(
                 "threshold": gate_thr[key][0] if key in gate_thr else (thr if key == "cal" else None),
                 "fpr_target": gate_thr[key][1] if key in gate_thr else fpr_target,
                 "reward_form": reward_form,
+                "val": val_summary(val_rep),
                 "detector": None if detector is None else detector.to_dict(),
                 "n_obs_features": len(keep),
                 "hidden": list(hidden),

@@ -63,6 +63,10 @@ def main() -> int:
     ap.add_argument("--with-transfer", action="store_true")
     ap.add_argument("--runs-dir", default="experiments/runs")
     ap.add_argument("--overlay-all", action="store_true")
+    ap.add_argument(
+        "--overlay-include", nargs="*", default=[],
+        help="only list RL models whose label contains one of these, e.g. --overlay-include gate",
+    )  # fmt: skip
     args = ap.parse_args()
     det = DetectorConfig(
         args.det_folds, args.det_max_iter, dd.learning_rate, args.det_benign_rate, args.det_context
@@ -78,7 +82,9 @@ def main() -> int:
             test_all=args.test_all, in_dataset_only=not args.with_transfer,
         )  # fmt: skip
         excl = () if args.overlay_all else ("quick", "temporal_grid")
-        md = frontier_markdown(result, rl_overlay(args.runs_dir, args.source, excl))
+        md = frontier_markdown(
+            result, rl_overlay(args.runs_dir, args.source, excl, tuple(args.overlay_include))
+        )
         run_dir = create_run_dir(cfg, tag=f"detrules-{args.source}")
         (run_dir / "results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
         (run_dir / "frontier.md").write_text(md, encoding="utf-8")

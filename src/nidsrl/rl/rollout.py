@@ -22,6 +22,7 @@ import numpy as np
 
 from nidsrl.data.scaling import load_scaler
 from nidsrl.data.splits import load_plan
+from nidsrl.data.taxonomy import BENIGN, GROUPS
 from nidsrl.eval.metrics import (
     binary_report_from_counts,
     group_report_weighted,
@@ -111,10 +112,60 @@ def summarize_results(
     return {
         "n_flows": int(total.sum()),
         "binary": binary,
+        "detection": detection_report(alert, held, A, B, cats, min_group_flows),
         "ranking": ranking_report_weighted(score, A, B),
         "groups": group_report_weighted(alert, cats, shared or [], unseen or [], min_group_flows),
         "response": response,
     }
+
+
+def val_summary(report: dict[str, Any]) -> dict[str, Any]:
+    """Compact source-validation metrics stored in `meta["val"]` (response and detection-only)."""
+    b, rs = report["binary"], report["response"]
+    d = report.get("detection", {}).get("binary", {})
+    return {
+        "macro_f1": b["macro_f1"],
+        "tpr": b["tpr"],
+        "fpr": b["fpr"],
+        "prevented": rs["prevented_attack_share"],
+        "collateral": rs["collateral_benign_share"],
+        "det_tpr": d.get("tpr"),
+        "det_fpr": d.get("fpr"),
+        "det_macro_f1": d.get("macro_f1"),
+        "roc_auc": report["ranking"].get("roc_auc"),
+    }
+
+
+def detection_report(
+    alert: np.ndarray,
+    held: np.ndarray,
+    A: np.ndarray,
+    B: np.ndarray,
+    cats: np.ndarray,
+    min_group_flows: int = 500,
+) -> dict[str, Any]:
+    """Detection quality of the decisions the policy actually made.
+
+    `binary` / `groups` in the summary credit every HELD flow with its pair's alert (a held attack
+    flow counts as detected, a held benign flow as a false alarm), which measures the response.
+    Here only groups that were DECIDED (not held) are scored, each by its own alert, so the numbers
+    reflect detection alone. The denominator excludes held groups, so it depends on the policy.
+    """
+    decided = ~np.asarray(held, dtype=bool)
+    al = np.asarray(alert, dtype=bool)[decided]
+    a, b = A[decided], B[decided]
+    total = float((A + B).sum())
+    out: dict[str, Any] = {
+        "n_decided_groups": int(decided.sum()),
+        "decided_flow_share": float((a + b).sum() / total) if total else None,
+    }
+    out["binary"] = binary_report_from_counts(
+        float(a[al].sum()), float(b[al].sum()), float(a[~al].sum()), float(b[~al].sum())
+    )
+    others = [g for g in GROUPS if g != BENIGN]
+    per_cat = group_report_weighted(al, cats[decided], others, [], min_group_flows)
+    out["per_category_recall"] = per_cat["shared"]
+    return out
 
 
 def evaluate_loaded_runs(

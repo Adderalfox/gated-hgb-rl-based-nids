@@ -257,3 +257,101 @@ def test_run_dqn_with_detector_context_keeps_the_agent_observation_width(world, 
     for res in out.values():
         assert res["meta"]["n_obs_features"] == OBS_DIM + 1  # context lives inside the detector
         assert res["meta"]["detector"]["context"] == "both"
+
+
+# ---- detection-only metrics, validation metrics, per-category recall
+
+
+def _result(alert, held, A, B, cats):
+    from nidsrl.rl.env import RunResult
+
+    n = len(alert)
+    held = np.array(held, bool)
+    return RunResult(
+        alert=np.array(alert, bool), score=np.zeros(n, np.float32), held=held,
+        A=np.array(A, np.int64), B=np.array(B, np.int64), cats=np.array(cats, np.int64),
+        n_inspect=0, n_block=0, n_decisions=int((~held).sum()), final_transitions={},
+    )  # fmt: skip
+
+
+def test_detection_report_scores_only_decided_groups_and_differs_from_response_metrics():
+    from nidsrl.rl.rollout import summarize_results
+
+    def c(b=0, dos=0, recon=0):  # columns follow GROUPS: benign, dos, recon, ...
+        return [b, dos, recon, 0, 0, 0, 0, 0]
+
+    #   decided attack(dos, alerted)  decided attack(recon, missed)  held attack  decided benign  held benign
+    res = _result(
+        alert=[True, False, True, False, True],
+        held=[False, False, True, False, True],
+        A=[10, 10, 10, 0, 0], B=[0, 0, 0, 10, 10],
+        cats=[c(dos=10), c(recon=10), c(dos=10), c(b=10), c(b=10)],
+    )  # fmt: skip
+    out = summarize_results([res], min_group_flows=1)
+    det = out["detection"]
+    assert det["n_decided_groups"] == 3
+    assert det["binary"]["tpr"] == pytest.approx(0.5)  # 10 of 20 decided attack flows alerted
+    assert det["binary"]["fpr"] == pytest.approx(0.0)  # the held benign group is excluded
+    assert out["binary"]["tpr"] == pytest.approx(2 / 3)  # response accounting credits held flows
+    assert out["binary"]["fpr"] == pytest.approx(0.5)  # ... and charges held benign flows
+    assert det["per_category_recall"]["dos"]["recall"] == pytest.approx(1.0)
+    assert det["per_category_recall"]["recon"]["recall"] == pytest.approx(0.0)
+    assert out["response"]["prevented_attack_share"] == pytest.approx(1 / 3)
+
+
+def test_run_dqn_stores_validation_and_detection_metrics_for_every_policy(world, monkeypatch):
+    root, _, _ = world
+    _stub_torch(monkeypatch)
+    import nidsrl.experiments.dqn as dq
+    from nidsrl.rl.trainer import TrainConfig
+
+    tc = TrainConfig(epochs=1, learn_start=100, batch_size=64, buffer_capacity=5000,
+                     eps_decay_windows=100, patience=0)  # fmt: skip
+    out = dq.run_dqn(root, "a", 0, train_cfg=tc, min_group_flows=50, targets=["a"],
+                     detector=SMALL, gate_fprs=(0.1,), log=lambda *_: None)  # fmt: skip
+    for key, res in out.items():
+        v = res["meta"]["val"]
+        assert set(v) >= {"macro_f1", "prevented", "collateral", "det_tpr", "det_fpr"}, key
+        assert all(v[k] is not None for k in ("macro_f1", "prevented", "det_tpr")), key
+        assert "detection" in res["pairs"][0] and "binary" in res["pairs"][0]["detection"]
+    json.dumps(out)
+
+
+def test_overlay_exposes_detection_and_validation_columns_and_include_filter(tmp_path):
+    from nidsrl.experiments.policy_frontier import rl_overlay
+
+    def write(name, model, with_val):
+        d = tmp_path / name
+        d.mkdir()
+        meta = {"kind": "rl_env", "model": model, "variant": "", "seed": 0}
+        if with_val:
+            meta["val"] = {"macro_f1": 0.8, "prevented": 0.6, "collateral": 0.05,
+                           "det_tpr": 0.7, "det_fpr": 0.02}  # fmt: skip
+        pair = {
+            "source": "a", "target": "a", "kind": "in_dataset", "eval_set": "test", "n_flows": 10,
+            "binary": {"macro_f1": 0.9, "tpr": 0.8, "fpr": 0.03}, "ranking": {"roc_auc": 0.9},
+            "response": {"prevented_attack_share": 0.5, "collateral_benign_share": 0.02},
+            "detection": {"binary": {"tpr": 0.75, "fpr": 0.025, "macro_f1": 0.88}},
+        }  # fmt: skip
+        (d / "results.json").write_text(json.dumps({"meta": meta, "pairs": [pair]}))
+
+    write("20261214-100000_rl-new", "d3qn-new-gate3", True)
+    write("20261214-100001_rl-old", "d3qn-old", False)  # an older run without val metrics
+    rows = {o["model"]: o for o in rl_overlay(tmp_path, "a")}
+    assert rows["d3qn-new-gate3"]["val_prevented"] == pytest.approx(0.6)
+    assert rows["d3qn-new-gate3"]["det_tpr"] == pytest.approx(0.75)
+    assert rows["d3qn-old"]["val_prevented"] is None  # old runs simply lack validation columns
+    only = rl_overlay(tmp_path, "a", include=("gate",))
+    assert [o["model"] for o in only] == ["d3qn-new-gate3"]
+
+
+def test_compare_detectors_reports_recall_per_attack_category(world):
+    from nidsrl.experiments.detector_compare import compare_detectors, compare_markdown
+
+    root, _, _ = world
+    res = compare_detectors(root, "a", 0, variants=("none",), drop_groups=(), fprs=(0.1,),
+                            max_iter=10, benign_rate=0.5, log=lambda *_: None)  # fmt: skip
+    pc = res["rows"][0]["budgets"]["0.1"]["per_category"]
+    assert pc and all(0.0 <= v["recall"] <= 1.0 and v["n_flows"] > 0 for v in pc.values())
+    assert "benign" not in pc
+    assert "Test recall per attack category" in compare_markdown(res)
