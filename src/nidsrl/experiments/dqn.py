@@ -150,7 +150,7 @@ def run_dqn(
     for key, (policy, model) in policies.items():
         # source-validation metrics for every policy, so variants can be compared without test
         val_rep = evaluate_loaded_runs(
-            policy, val_runs_all, env_cfg=env_cfg, min_group_flows=min_group_flows
+            policy, val_runs_all, env_cfg=env_cfg, min_group_flows=min_group_flows, detection=True
         )
         t_eval = time.perf_counter()
         results = []

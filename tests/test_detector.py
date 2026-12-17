@@ -292,3 +292,85 @@ def test_compare_detectors_end_to_end_and_markdown(world):
     md = compare_markdown(res)
     assert "| both |" in md and "test TPR @0.05" in md
     json.dumps(res)
+
+
+# ---- port / target diversity (scan signals)
+
+
+def _port_run():
+    from nidsrl.rl.rundata import build_groups
+
+    # window 0: source 1 -> destination 9 sends 4 flows (ports 80, 80, 443, 22, source ports all
+    # different); source 1 -> destination 8 sends 2 flows (port 80, 80); source 2 -> 9: one flow.
+    win = np.zeros(7, dtype=np.int64)
+    src = np.array([1, 1, 1, 1, 1, 1, 2])
+    dst = np.array([9, 9, 9, 9, 8, 8, 9])
+    dp = np.array([80, 80, 443, 22, 80, 80, 80], dtype=np.uint16)
+    sp = np.array([1000, 1001, 1002, 1003, 2000, 2000, 3000], dtype=np.uint16)
+    x = np.zeros((7, 3), dtype=np.float32)
+    y = np.array([1, 1, 1, 1, 0, 0, 0], dtype=np.uint8)
+    cat = np.zeros(7, dtype=np.int8)
+    return build_groups(0, win, src, dst, x, y, cat, 4, ports=(sp, dp))
+
+
+def test_port_features_hand_computed():
+    from nidsrl.rl.rundata import N_PORT_FEATURES
+
+    run = _port_run()
+    f = run.g_ports
+    assert f.shape == (run.n_groups, N_PORT_FEATURES) and run.n_groups == 3
+    g = {(int(run.pair_src[run.g_pair[i]]), int(run.pair_dst[run.g_pair[i]])): i for i in range(3)}
+    big, small, other = f[g[(1, 9)]], f[g[(1, 8)]], f[g[(2, 9)]]
+    assert big[0] == pytest.approx(np.log1p(3) / 5) and big[1] == pytest.approx(np.log1p(4) / 5)
+    ent = -(0.5 * np.log(0.5) + 2 * 0.25 * np.log(0.25))
+    assert big[2] == pytest.approx(ent / np.log(65536)) and big[3] == pytest.approx(3 / 4)
+    assert small[0] == pytest.approx(np.log1p(1) / 5) and small[2] == pytest.approx(0.0, abs=1e-6)
+    assert small[3] == pytest.approx(1 / 2)
+    # targets probed by source 1 in the window: (9,80), (9,443), (9,22), (8,80) = 4; source 2: 1
+    assert big[4] == pytest.approx(np.log1p(4) / 8) and small[4] == pytest.approx(np.log1p(4) / 8)
+    assert other[4] == pytest.approx(np.log1p(1) / 8)
+
+
+def test_ports_context_needs_ports_and_widens_the_matrix():
+    from nidsrl.rl.detector import N_PORT_FEATURES, context_features
+    from nidsrl.rl.rundata import RunData
+
+    run = _port_run()
+    mc = np.arange(2)
+    assert context_features(run, mc, "ports").shape == (run.n_groups, N_PORT_FEATURES)
+    both = context_features(run, mc, "all").shape[1]
+    assert both == context_features(run, mc, "both").shape[1] + N_PORT_FEATURES
+    plain = make_run(SCENARIO, n_windows=6)  # built without port metadata
+    assert isinstance(plain, RunData) and plain.g_ports is None
+    with pytest.raises(ValueError, match="port metadata"):
+        context_features(plain, mc, "ports")
+
+
+def test_load_run_attaches_port_features(world):
+    from nidsrl.data.scaling import load_scaler
+    from nidsrl.rl.rundata import load_run, run_ids
+
+    root, _, _ = world
+    plan = __import__("nidsrl.data.splits", fromlist=["load_plan"]).load_plan(
+        root / "splits" / "a.json"
+    )
+    scaler = load_scaler(root / "scalers" / "a.json")
+    rid = run_ids(root / "a", plan, "train")[0]
+    run = load_run(root / "a", plan, "train", rid, scaler)
+    assert run.g_ports is not None and run.g_ports.shape == (run.n_groups, 5)
+    assert np.isfinite(run.g_ports).all()
+
+
+def test_detector_with_port_context_trains_end_to_end_and_is_comparable(world):
+    from nidsrl.experiments.detector_compare import compare_detectors
+
+    root, _, _ = world
+    res = compare_detectors(
+        root, "a", 0, variants=("none", "ports", "all"), drop_groups=(), fprs=(0.1,),
+        max_iter=10, benign_rate=0.5, log=lambda *_: None,
+    )  # fmt: skip
+    nf = {r["context"]: r["n_features"] for r in res["rows"]}
+    assert nf["ports"] == nf["none"] + 5 and nf["all"] > nf["ports"]
+    cfg = DetectorConfig(folds=2, max_iter=10, benign_rate=0.5, context="ports")
+    data = ScoredSourceData(root, "a", obs_keep_indices(), cfg, 0, **QUIET)
+    assert all(r.g_det is not None for r in data.runs("val") if r.n_groups)

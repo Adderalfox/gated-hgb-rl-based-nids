@@ -10,10 +10,12 @@ uv run python scripts/run_det_rules.py --source ton --seeds 0 1 2 --fprs 0.015 0
 ```
 uv run python scripts/train_dqn.py --source ton --seeds 0 1 2 --drop-groups host_fingerprint --detector hgb --targets ton --gamma 0 --epochs 3 --block-windows 12 --gate-fprs 0.01 0.02 0.025 0.03 0.04 --tag final-b12
 ```
-3. Per-category detector recall (no torch):
+3. Per-category detector recall, now including the port-diversity context (no torch):
 ```
-uv run python scripts/compare_detectors.py --source ton --seeds 0 --variants none both
+uv run python scripts/compare_detectors.py --source ton --seeds 0 --variants none ports all
 ```
+   Scanning (recon) recall was about 0 with the plain detector; this tests whether port / target
+   diversity fixes it. Choose by validation first (val AUC and the printed val TPR), then look at test.
 4. After step 2, rerun step 1 (without changes) to refresh the overlay, or just read the printed
    `source-val:` and `detection-only` lines.
 

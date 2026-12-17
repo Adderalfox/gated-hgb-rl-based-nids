@@ -22,12 +22,12 @@ from typing import Any
 import numpy as np
 
 from nidsrl.rl.env import N_CONT
-from nidsrl.rl.rundata import N_FEATURES, RunData
+from nidsrl.rl.rundata import N_FEATURES, N_PORT_FEATURES, RunData
 
 STATIC_COLS = N_FEATURES + N_CONT + 1  # observation columns before the history block
 
 
-CONTEXT_KINDS = ("none", "temporal", "host", "both")
+CONTEXT_KINDS = ("none", "temporal", "host", "both", "ports", "all")
 N_TEMPORAL_SCALARS = 6
 N_HOST = 4
 
@@ -39,7 +39,8 @@ class DetectorConfig:
     learning_rate: float = 0.1
     benign_rate: float = 0.2  # keep this share of non-attack-majority groups (re-weighted)
     # Extra label-free, action-free context for the detector (see `context_features`):
-    # "temporal" = the pair's own past windows, "host" = same-window fan-out / fan-in counts.
+    # "temporal" = the pair's own past windows, "host" = same-window fan-out / fan-in counts,
+    # "ports" = port / target diversity (scan signals), "both" = temporal + host, "all" = all three.
     context: str = "none"
 
     def __post_init__(self) -> None:
@@ -124,13 +125,24 @@ def host_features(run: RunData) -> np.ndarray:
     return out
 
 
+def ports_features(run: RunData) -> np.ndarray:
+    """Port / target diversity per group (`RunData.g_ports`), (G, 5)."""
+    if run.g_ports is None:
+        if run.n_groups == 0:
+            return np.zeros((0, N_PORT_FEATURES), dtype=np.float32)
+        raise ValueError("context 'ports'/'all' needs runs loaded with port metadata (g_ports)")
+    return run.g_ports.astype(np.float32)
+
+
 def context_features(run: RunData, mean_cols: np.ndarray, kind: str) -> np.ndarray:
-    """Context columns for `kind` in {"temporal", "host", "both"}; empty for "none"."""
+    """Context columns for `kind` (see `CONTEXT_KINDS`); empty for "none"."""
     parts = []
-    if kind in ("temporal", "both"):
+    if kind in ("temporal", "both", "all"):
         parts.append(temporal_features(run, mean_cols))
-    if kind in ("host", "both"):
+    if kind in ("host", "both", "all"):
         parts.append(host_features(run))
+    if kind in ("ports", "all"):
+        parts.append(ports_features(run))
     if not parts:
         return np.zeros((run.n_groups, 0), dtype=np.float32)
     return np.concatenate(parts, axis=1)

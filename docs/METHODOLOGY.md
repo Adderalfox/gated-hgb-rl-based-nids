@@ -16,7 +16,9 @@ work and as the starting point for the paper's methods section.
 
 ## Detector (supervised)
 - Gradient boosting on [group mean | group max | log flow count], optional label-free context
-  (`--det-context`, causal, counts only). Fitted on SOURCE TRAIN only.
+  (`--det-context`: temporal, host fan-out/in, ports, both, all; causal, counts and entropies only,
+  no host or port values). Fitted on SOURCE TRAIN only. Port / target diversity is built from the
+  port metadata kept in the processed flows (ADR 0003 excludes ports as raw features).
 - Train runs are scored out-of-fold (4 contiguous run blocks); val and test runs are scored by the
   model fitted on all train runs. The agent therefore never trains on scores from a model that saw
   the same runs.
@@ -37,9 +39,12 @@ work and as the starting point for the paper's methods section.
 - Response-level (`binary`, `prevented`, `collateral`): every HELD flow inherits its pair's alert, so
   a held attack flow counts as detected / prevented and a held benign flow as a false alarm /
   collateral. They measure the response, not detection.
-- Detection-only (`detection`, stored in every result since this patch): only groups the policy
-  actually decided (not held) are scored, each by its own alert, plus per-category recall. The
-  denominator depends on the policy.
+- Monitor-mode detection (`monitor_detection`, stored in every result): the same policy is rolled
+  out a second time with every hold switched off, so it decides on EVERY group, and those alerts
+  are scored (rates plus per-category recall). Do not score only the groups that were not held:
+  that drops exactly the pairs that were detected and held, and biases the rates down (an earlier
+  version of this metric did that; its numbers are wrong and must not be quoted). The observation
+  history differs from the real closed loop, so this measures the policy as a monitor.
 - Detector-only comparisons (`scripts/compare_detectors.py`) score all groups with no environment.
 - The ranking AUC in the RL results mixes decided and held groups (held groups inherit a score).
 - Use stride 1 for everything reported. Stride-10 subsets overstated TPR by about 0.14.

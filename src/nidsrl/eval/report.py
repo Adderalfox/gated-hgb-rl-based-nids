@@ -21,9 +21,9 @@ METRIC_PATHS: dict[str, tuple[str, ...]] = {
     "unseen_detection_rate": ("groups", "unseen_detection_rate"),
     "prevented": ("response", "prevented_attack_share"),
     "collateral": ("response", "collateral_benign_share"),
-    "det_tpr": ("detection", "binary", "tpr"),
-    "det_fpr": ("detection", "binary", "fpr"),
-    "det_macro_f1": ("detection", "binary", "macro_f1"),
+    "det_tpr": ("monitor_detection", "binary", "tpr"),
+    "det_fpr": ("monitor_detection", "binary", "fpr"),
+    "det_macro_f1": ("monitor_detection", "binary", "macro_f1"),
 }
 
 

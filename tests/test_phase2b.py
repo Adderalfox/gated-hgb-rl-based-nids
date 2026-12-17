@@ -274,29 +274,50 @@ def _result(alert, held, A, B, cats):
     )  # fmt: skip
 
 
-def test_detection_report_scores_only_decided_groups_and_differs_from_response_metrics():
+def test_monitor_detection_scores_every_group_and_differs_from_response_metrics():
     from nidsrl.rl.rollout import summarize_results
 
     def c(b=0, dos=0, recon=0):  # columns follow GROUPS: benign, dos, recon, ...
         return [b, dos, recon, 0, 0, 0, 0, 0]
 
-    #   decided attack(dos, alerted)  decided attack(recon, missed)  held attack  decided benign  held benign
-    res = _result(
-        alert=[True, False, True, False, True],
-        held=[False, False, True, False, True],
-        A=[10, 10, 10, 0, 0], B=[0, 0, 0, 10, 10],
-        cats=[c(dos=10), c(recon=10), c(dos=10), c(b=10), c(b=10)],
-    )  # fmt: skip
-    out = summarize_results([res], min_group_flows=1)
-    det = out["detection"]
-    assert det["n_decided_groups"] == 3
-    assert det["binary"]["tpr"] == pytest.approx(0.5)  # 10 of 20 decided attack flows alerted
-    assert det["binary"]["fpr"] == pytest.approx(0.0)  # the held benign group is excluded
+    cats = [c(dos=10), c(recon=10), c(dos=10), c(b=10), c(b=10)]
+    A, B = [10, 10, 10, 0, 0], [0, 0, 0, 10, 10]
+    # closed loop: group 0 alerted, groups 2 and 4 were HELD (inherit the alert)
+    res = _result([True, False, True, False, True], [False, False, True, False, True], A, B, cats)
+    # monitoring mode: nothing held, every group decided by its own alert
+    mon = _result([True, False, True, False, False], [False] * 5, A, B, cats)
+    out = summarize_results([res], min_group_flows=1, monitor_results=[mon])
     assert out["binary"]["tpr"] == pytest.approx(2 / 3)  # response accounting credits held flows
     assert out["binary"]["fpr"] == pytest.approx(0.5)  # ... and charges held benign flows
+    det = out["monitor_detection"]
+    assert det["n_decided_groups"] == 5
+    assert det["binary"]["tpr"] == pytest.approx(2 / 3)  # 20 of 30 attack flows alerted
+    assert det["binary"]["fpr"] == pytest.approx(0.0)
     assert det["per_category_recall"]["dos"]["recall"] == pytest.approx(1.0)
     assert det["per_category_recall"]["recon"]["recall"] == pytest.approx(0.0)
-    assert out["response"]["prevented_attack_share"] == pytest.approx(1 / 3)
+    assert summarize_results([res], min_group_flows=1)["monitor_detection"] is None
+
+
+def test_monitor_pass_isolates_detection_from_the_credit_a_hold_gives():
+    from nidsrl.rl.rollout import evaluate_loaded_runs
+
+    run = make_run([(w, 1, 9, 40, 0) for w in range(20)], n_windows=20)
+    run.g_det = np.where(run.g_win < 5, 0.99, 0.01).astype(np.float32)  # detector fires early only
+    cfg = EnvConfig(1, 12, RewardConfig(u_a=1.0, u_b=1.0))
+
+    def q_block(x):
+        q = np.zeros((len(x), 3), dtype=np.float32)
+        q[:, BLOCK] = 1.0
+        return q
+
+    gate = float(det_feature(np.array([0.5]))[0])
+    keep = add_detector_column(obs_keep_indices())
+    pol = DetGatedQPolicy(q_block, gate, keep)
+    rep = evaluate_loaded_runs(pol, [run], env_cfg=cfg, min_group_flows=1, detection=True)
+    assert rep["monitor_detection"]["binary"]["tpr"] == pytest.approx(5 / 20)  # detector alone
+    assert rep["binary"]["tpr"] > 0.6  # held windows are credited by response accounting
+    plain = evaluate_loaded_runs(pol, [run], env_cfg=cfg, min_group_flows=1)
+    assert plain["monitor_detection"] is None  # off unless asked (training validation)
 
 
 def test_run_dqn_stores_validation_and_detection_metrics_for_every_policy(world, monkeypatch):
@@ -313,7 +334,7 @@ def test_run_dqn_stores_validation_and_detection_metrics_for_every_policy(world,
         v = res["meta"]["val"]
         assert set(v) >= {"macro_f1", "prevented", "collateral", "det_tpr", "det_fpr"}, key
         assert all(v[k] is not None for k in ("macro_f1", "prevented", "det_tpr")), key
-        assert "detection" in res["pairs"][0] and "binary" in res["pairs"][0]["detection"]
+        assert "binary" in res["pairs"][0]["monitor_detection"]
     json.dumps(out)
 
 
@@ -331,7 +352,7 @@ def test_overlay_exposes_detection_and_validation_columns_and_include_filter(tmp
             "source": "a", "target": "a", "kind": "in_dataset", "eval_set": "test", "n_flows": 10,
             "binary": {"macro_f1": 0.9, "tpr": 0.8, "fpr": 0.03}, "ranking": {"roc_auc": 0.9},
             "response": {"prevented_attack_share": 0.5, "collateral_benign_share": 0.02},
-            "detection": {"binary": {"tpr": 0.75, "fpr": 0.025, "macro_f1": 0.88}},
+            "monitor_detection": {"binary": {"tpr": 0.75, "fpr": 0.025, "macro_f1": 0.88}},
         }  # fmt: skip
         (d / "results.json").write_text(json.dumps({"meta": meta, "pairs": [pair]}))
 
@@ -354,4 +375,11 @@ def test_compare_detectors_reports_recall_per_attack_category(world):
     pc = res["rows"][0]["budgets"]["0.1"]["per_category"]
     assert pc and all(0.0 <= v["recall"] <= 1.0 and v["n_flows"] > 0 for v in pc.values())
     assert "benign" not in pc
-    assert "Test recall per attack category" in compare_markdown(res)
+    ceil = res["oracle_ceiling"]
+    assert set(ceil) == set(pc) and all(0.0 <= v["recall"] <= 1.0 for v in ceil.values())
+    md = compare_markdown(res)
+    assert "Test recall per attack category" in md and "Ceiling" in md and "Learnability" in md
+    auc = res["rows"][0]["per_category_auc"]
+    assert set(auc) == {"test", "train"} and auc["test"]
+    assert all(0.0 <= v <= 1.0 for v in auc["test"].values())
+    assert "per_category_train" in res["rows"][0]["budgets"]["0.1"]

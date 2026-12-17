@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -85,8 +86,13 @@ def summarize_results(
     shared: list[str] | None = None,
     unseen: list[str] | None = None,
     min_group_flows: int = 500,
+    monitor_results: list[RunResult] | None = None,
 ) -> dict[str, Any]:
-    """Flow-level metrics and response metrics from per-group results of several runs."""
+    """Flow-level metrics and response metrics from per-group results of several runs.
+
+    `monitor_results` are the same runs rolled out with every hold switched off (see
+    `monitor_rollouts`); they give `monitor_detection`, detection quality over ALL groups.
+    """
     alert = np.concatenate([r.alert for r in results])
     score = np.concatenate([r.score for r in results])
     held = np.concatenate([r.held for r in results])
@@ -112,7 +118,11 @@ def summarize_results(
     return {
         "n_flows": int(total.sum()),
         "binary": binary,
-        "detection": detection_report(alert, held, A, B, cats, min_group_flows),
+        "monitor_detection": (
+            None
+            if monitor_results is None
+            else _monitor_detection(monitor_results, min_group_flows)
+        ),
         "ranking": ranking_report_weighted(score, A, B),
         "groups": group_report_weighted(alert, cats, shared or [], unseen or [], min_group_flows),
         "response": response,
@@ -122,7 +132,7 @@ def summarize_results(
 def val_summary(report: dict[str, Any]) -> dict[str, Any]:
     """Compact source-validation metrics stored in `meta["val"]` (response and detection-only)."""
     b, rs = report["binary"], report["response"]
-    d = report.get("detection", {}).get("binary", {})
+    d = (report.get("monitor_detection") or {}).get("binary", {})
     return {
         "macro_f1": b["macro_f1"],
         "tpr": b["tpr"],
@@ -136,6 +146,30 @@ def val_summary(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def monitor_rollouts(
+    policy: Policy, runs: list[RunData], env_cfg: EnvConfig | None
+) -> list[RunResult]:
+    """Roll the policy out with every hold switched off: it decides on EVERY group.
+
+    `binary` in the summary credits held flows with their pair's alert (response accounting).
+    Detection alone needs the policy's decision on each group regardless of earlier holds; scoring
+    only the groups left undecided would drop exactly the pairs that were detected and held, which
+    biases the rates downward. The observation history differs from the real closed loop (no
+    holds), so this measures the policy as a monitor.
+    """
+    cfg = replace(env_cfg or EnvConfig(), inspect_windows=0, block_windows=0)
+    env = HostPairEnv(cfg)
+    return [rollout_run(env, r, policy) for r in runs if r.n_groups > 0]
+
+
+def _monitor_detection(results: list[RunResult], min_group_flows: int) -> dict[str, Any]:
+    cat = lambda f: np.concatenate([getattr(r, f) for r in results])
+    return detection_report(
+        cat("alert"), cat("held"), cat("A").astype(np.float64),
+        cat("B").astype(np.float64), cat("cats"), min_group_flows,
+    )  # fmt: skip
+
+
 def detection_report(
     alert: np.ndarray,
     held: np.ndarray,
@@ -144,12 +178,10 @@ def detection_report(
     cats: np.ndarray,
     min_group_flows: int = 500,
 ) -> dict[str, Any]:
-    """Detection quality of the decisions the policy actually made.
+    """Binary and per-category recall over the groups that were decided (not held).
 
-    `binary` / `groups` in the summary credit every HELD flow with its pair's alert (a held attack
-    flow counts as detected, a held benign flow as a false alarm), which measures the response.
-    Here only groups that were DECIDED (not held) are scored, each by its own alert, so the numbers
-    reflect detection alone. The denominator excludes held groups, so it depends on the policy.
+    Called on monitoring-mode results, where nothing is held, so every group is scored by its own
+    alert. Calling it on a normal rollout would score only the groups left undecided.
     """
     decided = ~np.asarray(held, dtype=bool)
     al = np.asarray(alert, dtype=bool)[decided]
@@ -176,13 +208,22 @@ def evaluate_loaded_runs(
     shared: list[str] | None = None,
     unseen: list[str] | None = None,
     min_group_flows: int = 500,
+    detection: bool = False,
 ) -> dict[str, Any]:
-    """Evaluate a policy on already loaded runs (used for validation during training)."""
+    """Evaluate a policy on already loaded runs (used for validation during training).
+
+    `detection=True` adds `monitor_detection` (a second, hold-free rollout; off by default
+    because training validation calls this every epoch).
+    """
     env = HostPairEnv(env_cfg)
     results = [rollout_run(env, r, policy) for r in runs if r.n_groups > 0]
     if not results:
         raise ValueError("No runs with data to evaluate")
-    return {"runs": len(results), **summarize_results(results, shared, unseen, min_group_flows)}
+    mon = monitor_rollouts(policy, runs, env_cfg) if detection else None
+    return {
+        "runs": len(results),
+        **summarize_results(results, shared, unseen, min_group_flows, monitor_results=mon),
+    }
 
 
 def evaluate_pair_rl(
@@ -195,6 +236,7 @@ def evaluate_pair_rl(
     run_stride: int = 1,
     window_s: int = 10,
     run_hook: Callable[[str, RunData], RunData] | None = None,
+    detection: bool = True,
 ) -> dict[str, Any]:
     """Evaluate a policy on one protocol pair with the SOURCE scaler (zero-shot for transfer).
 
@@ -210,6 +252,7 @@ def evaluate_pair_rl(
 
     env = HostPairEnv(env_cfg)
     results = []
+    monitor: list[RunResult] = []
     t0 = time.perf_counter()
     for rid in ids:
         run = load_run(target_dir, plan, pair["eval_set"], rid, scaler, window_s)
@@ -218,12 +261,15 @@ def evaluate_pair_rl(
         if run_hook is not None:
             run = run_hook(pair["eval_set"], run)
         results.append(rollout_run(env, run, policy))
+        if detection:
+            monitor.extend(monitor_rollouts(policy, [run], env_cfg))
     seconds = time.perf_counter() - t0
     if not results:
         raise ValueError(f"No data to evaluate for {pair['source']} -> {pair['target']}")
     summary = summarize_results(
-        results, pair["shared_groups"], pair["unseen_groups"], min_group_flows
-    )
+        results, pair["shared_groups"], pair["unseen_groups"], min_group_flows,
+        monitor_results=monitor if detection else None,
+    )  # fmt: skip
     return {
         "source": pair["source"],
         "target": pair["target"],

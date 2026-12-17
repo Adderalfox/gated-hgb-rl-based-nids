@@ -86,8 +86,8 @@ def _slim(report: dict[str, Any]) -> dict[str, Any]:
         "prevented": rs["prevented_attack_share"],
         "collateral": rs["collateral_benign_share"],
         "alerted": rs["alerted_flow_share"],
-        "det_tpr": report.get("detection", {}).get("binary", {}).get("tpr"),
-        "det_fpr": report.get("detection", {}).get("binary", {}).get("fpr"),
+        "det_tpr": (report.get("monitor_detection") or {}).get("binary", {}).get("tpr"),
+        "det_fpr": (report.get("monitor_detection") or {}).get("binary", {}).get("fpr"),
     }
 
 

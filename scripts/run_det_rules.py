@@ -24,7 +24,7 @@ from nidsrl.experiments.det_rules import (
 )
 from nidsrl.experiments.policy_frontier import DEFAULT_FPRS, frontier_markdown, rl_overlay
 from nidsrl.models.features import FEATURE_GROUPS
-from nidsrl.rl.detector import DetectorConfig
+from nidsrl.rl.detector import CONTEXT_KINDS, DetectorConfig
 from nidsrl.utils.runs import create_run_dir
 
 GROUP_CHOICES = [*sorted(FEATURE_GROUPS), "flowcount"]
@@ -52,7 +52,7 @@ def main() -> int:
     )  # fmt: skip
     dd = DetectorConfig()
     ap.add_argument(
-        "--det-context", choices=["none", "temporal", "host", "both"], default="none",
+        "--det-context", choices=CONTEXT_KINDS, default="none",
         help="extra label-free context for the detector (see scripts/compare_detectors.py)",
     )  # fmt: skip
     ap.add_argument("--det-folds", type=int, default=dd.folds)

@@ -46,6 +46,9 @@ class RunData:
     # Optional supervised detector probability per group (set by `nidsrl.rl.detector`); when
     # present the environment appends it to the observation. Never ground truth.
     g_det: np.ndarray | None = None
+    # Optional port / target diversity per group (G, N_PORT_FEATURES), see `_port_features`.
+    # Counts and entropies only, never port values, so it carries no host or service identity.
+    g_ports: np.ndarray | None = None
 
     @property
     def n_groups(self) -> int:
@@ -63,6 +66,62 @@ def run_ids(dataset_dir: str | Path, plan: dict[str, Any], split: str) -> list[i
         start = pd.read_parquet(path, columns=["start_ms"])["start_ms"].to_numpy()
         ids.update(np.unique(start // RUN_MS).tolist())
     return sorted(ids)
+
+
+N_PORT_FEATURES = 5
+
+
+def _unique_per_group(gi: np.ndarray, values: np.ndarray, n_groups: int) -> np.ndarray:
+    """Number of distinct `values` inside each group (`gi` is the group index of every flow)."""
+    key = np.unique(gi.astype(np.int64) * (int(values.max()) + 1) + values.astype(np.int64))
+    return np.bincount(key // (int(values.max()) + 1), minlength=n_groups)
+
+
+def _port_features(
+    win: np.ndarray,
+    src: np.ndarray,
+    dst: np.ndarray,
+    src_port: np.ndarray,
+    dst_port: np.ndarray,
+    starts: np.ndarray,
+    counts: np.ndarray,
+) -> np.ndarray:
+    """Port / target diversity of each group; all inputs are ordered like the groups.
+
+    Columns: log distinct destination ports, log distinct source ports, destination-port entropy
+    (scaled to [0, 1]), distinct destination ports per flow, and log number of distinct
+    (destination host, destination port) targets the SOURCE host probed in the same window. A
+    scan touches many ports or targets with few flows each; ordinary traffic reuses a few.
+    """
+    G = len(starts)
+    gi = np.repeat(np.arange(G), counts)
+    dp = dst_port.astype(np.int64)
+    n_dp = _unique_per_group(gi, dp, G)
+    n_sp = _unique_per_group(gi, src_port.astype(np.int64), G)
+    u, cnt = np.unique(gi.astype(np.int64) * 65536 + dp, return_counts=True)
+    gg = u // 65536
+    p = cnt / counts[gg]
+    entropy = -np.bincount(gg, weights=p * np.log(p), minlength=G)
+    # targets probed by the source in this window, across all of its pairs
+    _, src_l = np.unique(src, return_inverse=True)  # dense local ids keep the keys small
+    _, dst_l = np.unique(dst, return_inverse=True)
+    n_dst = int(dst_l.max()) + 1
+    ks = win.astype(np.int64) * (int(src_l.max()) + 1) + src_l.astype(np.int64)
+    tgt = dst_l.astype(np.int64) * 65536 + dp
+    pair_key = np.unique(ks * (n_dst * 65536) + tgt)
+    k_unique, k_cnt = np.unique(pair_key // (n_dst * 65536), return_counts=True)
+    n_targets = k_cnt[np.searchsorted(k_unique, ks[starts])]
+    out = np.stack(
+        [
+            np.log1p(n_dp) / 5.0,
+            np.log1p(n_sp) / 5.0,
+            entropy / np.log(65536.0),
+            n_dp / counts,
+            np.log1p(n_targets) / 8.0,
+        ],
+        axis=1,
+    )
+    return out.astype(np.float32)
 
 
 def _empty(run_id: int, n_windows: int) -> RunData:
@@ -96,8 +155,9 @@ def build_groups(
     y: np.ndarray,
     cat: np.ndarray,
     n_windows: int,
+    ports: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> RunData:
-    """Aggregate flows into (window, pair) groups."""
+    """Aggregate flows into (window, pair) groups. `ports` = (source ports, destination ports)."""
     if len(win) == 0:
         return _empty(run_id, n_windows)
     key = (src.astype(np.int64) << 32) | dst.astype(np.int64)
@@ -125,6 +185,11 @@ def build_groups(
     order_pw = np.lexsort((g_win, g_pair))
     pos = np.empty(len(order_pw), dtype=np.int64)
     pos[order_pw] = np.arange(len(order_pw))
+    g_ports = None
+    if ports is not None:
+        g_ports = _port_features(
+            win[order], src[order], dst[order], ports[0][order], ports[1][order], starts, counts
+        )
     return RunData(
         run_id=run_id,
         n_windows=n_windows,
@@ -142,6 +207,7 @@ def build_groups(
         win_ptr=np.searchsorted(g_win, np.arange(n_windows + 1)).astype(np.int64),
         order_pw=order_pw,
         pos_in_pw=pos,
+        g_ports=g_ports,
     )
 
 
@@ -180,4 +246,7 @@ def load_run(
         df["label"].to_numpy(dtype=np.uint8),
         cat,
         n_windows,
+        ports=(df["src_port"].to_numpy(), df["dst_port"].to_numpy())
+        if {"src_port", "dst_port"} <= set(df.columns)
+        else None,
     )

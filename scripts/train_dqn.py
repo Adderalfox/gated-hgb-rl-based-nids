@@ -23,7 +23,7 @@ from nidsrl.config import load_config
 from nidsrl.experiments.dqn import VARIANTS, run_dqn
 from nidsrl.experiments.rl_common import format_pair
 from nidsrl.models.features import FEATURE_GROUPS
-from nidsrl.rl.detector import DetectorConfig
+from nidsrl.rl.detector import CONTEXT_KINDS, DetectorConfig
 from nidsrl.rl.trainer import TrainConfig
 from nidsrl.utils.runs import create_run_dir
 
@@ -78,7 +78,7 @@ def main() -> int:
     )  # fmt: skip
     dd = DetectorConfig()
     ap.add_argument(
-        "--det-context", choices=["none", "temporal", "host", "both"], default="none",
+        "--det-context", choices=CONTEXT_KINDS, default="none",
         help="extra label-free context for the detector (see scripts/compare_detectors.py)",
     )  # fmt: skip
     ap.add_argument("--det-folds", type=int, default=dd.folds)
@@ -127,7 +127,7 @@ def main() -> int:
             if all(v.get(k) is not None for k in needed):
                 print(
                     f"  source-val: macroF1={v['macro_f1']:.3f} prevented={v['prevented']:.3f} "
-                    f"collateral={v['collateral']:.3f} detection-only TPR={v['det_tpr']:.3f} "
+                    f"collateral={v['collateral']:.3f} monitor-mode detection TPR={v['det_tpr']:.3f} "
                     f"FPR={v['det_fpr']:.4f}"
                 )
             print(f"  saved: {run_dir}\n")
